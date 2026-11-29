@@ -2,7 +2,9 @@
 <manifest xmlns:android="http://android.com"
     xmlns:tools="http://android.com">
 
-    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+    <uses-feature
+        android:glEsVersion="0x00030002"
+        android:required="true" />
 
     <application
         android:allowBackup="true"
@@ -10,6 +12,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Material3.DayNight.NoActionBar"
         tools:replace="android:allowBackup,android:label">
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -19,6 +22,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
     </application>
 
 </manifest>
