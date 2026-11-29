@@ -1,6 +1,6 @@
 
 <p align="center">
-  <img src="logo/logo.svg" width="160" alt="OpenVectorBlur logo">
+  <img src="logo/logo (1).svg" width="160" alt="OpenVectorBlur logo">
 </p>
 
 <h1 align="center">OpenVectorBlur</h1>
