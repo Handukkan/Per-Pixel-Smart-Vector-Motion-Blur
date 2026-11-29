@@ -41,7 +41,7 @@ void main() {
         totalWeight += wF;
 
         // Backward trace along uCurrentFrame only
-        vec2 uvB = clamp(vUv - vBack * t, vec2(0.0), vec2(1.0));
+        vec2 uvB = clamp(vUv + vBack * t, vec2(0.0), vec2(1.0));
         vec2 sampleBack = texture(uMotionVectors, uvB).ba;
         float wB = exp(-length(sampleBack - centerBack) * 30.0);
         accum += texture(uCurrentFrame, uvB) * wB;
