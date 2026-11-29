@@ -28,25 +28,91 @@ static void consistencyFilter(const Mat& flow, const Mat& check, float thresh, M
     CV_Assert(flow.size() == check.size());
 
     out = Mat::zeros(flow.size(), CV_32FC2);
-    const int w = flow.cols, h = flow.rows;
+
+    const int w = flow.cols;
+    const int h = flow.rows;
     const float thresh2 = thresh * thresh;
 
     for (int y = 0; y < h; ++y) {
         const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
         cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
+
         for (int x = 0; x < w; ++x) {
-            const int tx = cvRound(x + f[x][0]);
-            const int ty = cvRound(y + f[x][1]);
+            const float fx = f[x][0];
+            const float fy = f[x][1];
+
+            if (!std::isfinite(fx) || !std::isfinite(fy)) continue;
+
+            const int tx = cvRound(x + fx);
+            const int ty = cvRound(y + fy);
+
             if (tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
 
             const cv::Vec2f& r = check.at<cv::Vec2f>(ty, tx);
-            const float ex = f[x][0] + r[0];
-            const float ey = f[x][1] + r[1];
-            if (ex * ex + ey * ey <= thresh2) o[x] = f[x];
+
+            const float ex = fx + r[0];
+            const float ey = fy + r[1];
+
+            if (ex * ex + ey * ey <= thresh2) {
+                o[x] = cv::Vec2f(fx, fy);
+            }
         }
     }
 }
 
+static void smoothValidVectors(const Mat& in, Mat& out) {
+    CV_Assert(in.type() == CV_32FC2);
+
+    out = Mat::zeros(in.size(), CV_32FC2);
+
+    constexpr int radius = 2;
+
+    for (int y = 0; y < in.rows; ++y) {
+        cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
+
+        for (int x = 0; x < in.cols; ++x) {
+            float sumX = 0.0f;
+            float sumY = 0.0f;
+            float weightSum = 0.0f;
+
+            for (int ky = -radius; ky <= radius; ++ky) {
+                const int yy = y + ky;
+                if (yy < 0 || yy >= in.rows) continue;
+
+                const cv::Vec2f* row = in.ptr<cv::Vec2f>(yy);
+
+                for (int kx = -radius; kx <= radius; ++kx) {
+                    const int xx = x + kx;
+                    if (xx < 0 || xx >= in.cols) continue;
+
+                    const cv::Vec2f v = row[xx];
+
+                    const float length2 = v[0] * v[0] + v[1] * v[1];
+                    if (length2 < 1e-8f) continue;
+
+                    // Reject obviously broken vector magnitudes.
+                    if (std::sqrt(length2) > 300.0f) continue;
+
+                    const float distance2 =
+                        static_cast<float>(kx * kx + ky * ky);
+                    const float weight =
+                        std::exp(-distance2 / 3.0f);
+
+                    sumX += v[0] * weight;
+                    sumY += v[1] * weight;
+                    weightSum += weight;
+                }
+            }
+
+            if (weightSum > 0.0f) {
+                o[x] = cv::Vec2f(
+                    sumX / weightSum,
+                    sumY / weightSum
+                );
+            }
+        }
+    }
+}
 // If you already have initEngine elsewhere, delete this one and make
 // `disFlow` an `extern` declaration instead of defining it above.
 extern "C" JNIEXPORT void JNICALL
@@ -114,10 +180,13 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         Mat fwdOk, backOk;
         consistencyFilter(flowFwd, flowFwdCheck, thresh, fwdOk);
         consistencyFilter(flowBack, flowBackCheck, thresh, backOk);
-
-        // Light smoothing to fill the holes left by rejected vectors.
-        cv::GaussianBlur(fwdOk, fwdOk, cv::Size(5, 5), 0);
-        cv::GaussianBlur(backOk, backOk, cv::Size(5, 5), 0);
+        Mat fwdSmoothed;
+        Mat backSmoothed;
+        smoothValidVectors(fwdOk, fwdSmoothed);
+        smoothValidVectors(backOk, backSmoothed);
+        
+        fwdOk = fwdSmoothed;
+        backOk = backSmoothed;
 
         // Interleave as fx, fy, bx, by per pixel.
         std::vector<Mat> f, b;
