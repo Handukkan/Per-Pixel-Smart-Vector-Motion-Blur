@@ -114,6 +114,22 @@ class MainActivity : AppCompatActivity() {
             setTitleTextColor(onSurface)
             setBackgroundColor(surface)
         }
+        
+        // Credits button (top right)
+        val creditsIcon = ContextCompat.getDrawable(this, android.R.drawable.ic_dialog_info)
+        	?.mutate()
+    		?.also { it.setTint(onSurface) }
+        toolbar.menu.add(0, 1, 0, "Credits").apply {
+        	icon = creditsIcon
+    		setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
+        }
+        
+        toolbar.setOnMenuItemClickListener { item ->
+            if (item.itemId == 1) {
+                startActivity(Intent(this, CreditsActivity::class.java))
+            true
+        	} else false
+        }
         root.addView(toolbar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
