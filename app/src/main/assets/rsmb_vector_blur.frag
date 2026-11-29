@@ -19,7 +19,7 @@ const float BACK_SIGN = 1.0;
 // Unfiltered vector fetch: LINEAR filtering would blend foreground and
 // background vectors at edges and invent in-between motions.
 vec4 fetchVec(vec2 uv, vec2 flowSize) {
-    ivec2 p = clamp(ivec2(uv * flowSize), ivec2(0), ivec2(flowSize) - 1.0);
+    ivec2 p = clamp(ivec2(uv * flowSize), ivec2(0), ivec2(flowSize) - ivec2(1));
     return texelFetch(uMotionVectors, p, 0);
 }
 
