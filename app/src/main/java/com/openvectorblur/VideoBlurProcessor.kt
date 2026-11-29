@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -18,9 +19,13 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30 as GL
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -30,31 +35,65 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Offline RSMB-style vector motion blur for video.
  *
- * Pipeline per frame N: decode (MediaCodec -> SurfaceTexture -> RGBA) -> grayscale ->
+ * Export pipeline per frame N: decode (MediaCodec -> SurfaceTexture -> RGBA) -> grayscale ->
  * NativeFlow bidirectional vectors -> GLES 3.2 blur of frame N only -> MediaCodec AVC + MediaMuxer.
  *
  * - Frame count, per-frame timestamps, width/height and rotation are preserved (no interpolation).
  * - All frames and vectors are kept in GL "bottom-up" row order so pixel rows, vector Y and UV agree.
  * - Motion vectors returned by NativeFlow are expected in UV units (as consumed by rsmb_vector_blur.frag).
+ *
+ * Diagnostics: every public entry point wraps its whole pipeline in try / catch (Throwable) / finally.
+ * On failure the exact pipeline step and the full stack trace are sent to the `onLog` callback (and to
+ * logcat under the tag "OpenVectorBlur"), all MediaCodec / EGL / GL resources are released, and the
+ * failure is rethrown. A non-Exception Throwable (OutOfMemoryError, UnsatisfiedLinkError, ...) is
+ * rethrown wrapped in a RuntimeException (original attached as `cause`) so that callers which only
+ * `catch (e: Exception)` still get a clean, catchable failure instead of a process crash.
+ *
+ * Threading: all callbacks are invoked on the worker thread (Dispatchers.IO). Post to the UI thread
+ * yourself (runOnUiThread / withContext(Dispatchers.Main)).
  */
 object VideoBlurProcessor {
+
+    private const val TAG = "OpenVectorBlur"
+
+    /** Live export preview throttle: emit when EITHER limit is reached, whichever comes first. */
+    private const val PREVIEW_EVERY_N_FRAMES = 5
+    private const val PREVIEW_MIN_INTERVAL_MS = 250L
+
+    /** Longest edge (px) of the bitmaps delivered to `onFramePreview` during export. */
+    private const val PREVIEW_MAX_DIM = 640
+
+    /** Scrub preview: frames larger than this (long edge) are decoded pre-scaled on API 27+. */
+    private const val SCRUB_SOURCE_MAX_DIM = 1920
+
+    /** Scrub preview: how many frame steps we are willing to walk to find a frame different from `curr`. */
+    private const val SCRUB_MAX_NEIGHBOUR_ATTEMPTS = 3
+
+    private const val DECODER_STALL_TIMEOUT_MS = 15_000L
 
     @Volatile private var engineReady = false
     private val previewMutex = Mutex()
 
-    private fun ensureEngine() {
+    private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
             synchronized(this) {
                 if (!engineReady) {
+                    log.d("Initialising NativeFlow engine...")
                     NativeFlow.initEngine()
                     engineReady = true
+                    log.d("NativeFlow engine ready")
                 }
             }
         }
@@ -62,7 +101,14 @@ object VideoBlurProcessor {
 
     /**
      * Renders the whole video with motion blur into [outputFile] (H.264/MP4, original audio copied).
-     * [onProgress] receives 0..1 and is invoked on the worker thread, so post to the UI thread yourself.
+     *
+     * @param onProgress    exact progress: [percent] 0..100 plus a status line such as
+     *                      "Frame 42 / 120 (35%)". Invoked after every rendered frame.
+     * @param onFramePreview a freshly allocated, upright ARGB_8888 bitmap (long edge <= 640 px) of the
+     *                      frame the shader just rendered, read back with glReadPixels. Throttled to
+     *                      roughly every 5th frame or every 250 ms. The callee owns the bitmap.
+     * @param onLog         timestamped diagnostic lines (video info, FPS, color format, encoder start,
+     *                      stack traces on failure).
      */
     suspend fun processVideo(
         context: Context,
@@ -71,19 +117,24 @@ object VideoBlurProcessor {
         blurAmount: Float,
         sensitivity: Float,
         samples: Int,
-        onProgress: (Float) -> Unit
+        onProgress: (percent: Int, statusText: String) -> Unit = { _, _ -> },
+        onFramePreview: (bitmap: Bitmap) -> Unit = {},
+        onLog: (message: String) -> Unit = {}
     ): File = withContext(Dispatchers.IO) {
-        ensureEngine()
+        val log = DiagLog(onLog)
         runProcess(
             context.applicationContext, inputUri, outputFile,
-            blurAmount, sensitivity, samples, onProgress
+            blurAmount, sensitivity, samples,
+            onProgress, onFramePreview, log
         ) { ensureActive() }
         outputFile
     }
 
     /**
-     * Renders the blurred frame displayed at [positionMs]. The bitmap is rotated upright
-     * for display, using the video's rotation metadata.
+     * Renders the blurred frame displayed at [positionMs]. Three consecutive frames around the
+     * position (prev / curr / next) are fetched with MediaMetadataRetriever.OPTION_CLOSEST, converted to
+     * software ARGB_8888, run through NativeFlow and blurred by the same GLES 3.2 shader / FBO that the
+     * export uses. The returned bitmap is upright (MediaMetadataRetriever already applies rotation).
      */
     suspend fun renderSinglePreviewFrame(
         context: Context,
@@ -91,13 +142,14 @@ object VideoBlurProcessor {
         positionMs: Long,
         blurAmount: Float,
         sensitivity: Float,
-        samples: Int
+        samples: Int,
+        onLog: (message: String) -> Unit = {}
     ): Bitmap = previewMutex.withLock {
         withContext(Dispatchers.IO) {
-            ensureEngine()
+            val log = DiagLog(onLog)
             renderPreview(
                 context.applicationContext, videoUri, positionMs,
-                blurAmount, sensitivity, samples
+                blurAmount, sensitivity, samples, log
             ) { ensureActive() }
         }
     }
@@ -113,82 +165,190 @@ object VideoBlurProcessor {
         blurAmount: Float,
         sensitivity: Float,
         samples: Int,
-        onProgress: (Float) -> Unit,
+        onProgress: (Int, String) -> Unit,
+        onFramePreview: (Bitmap) -> Unit,
+        log: DiagLog,
         checkActive: () -> Unit
     ) {
-        val info = probe(context, uri)
-        val w = info.width
-        val h = info.height
-
-        outFile.absoluteFile.parentFile?.mkdirs()
-        if (outFile.exists()) outFile.delete()
+        var step = "init"
+        var frameNo = 0 // frames fully rendered + submitted to the encoder so far
+        val startMs = SystemClock.elapsedRealtime()
 
         var audioExtractor: MediaExtractor? = null
         var audioFormat: MediaFormat? = null
-        run {
-            val ex = MediaExtractor()
-            try {
-                ex.setDataSource(context, uri, null)
-                for (i in 0 until ex.trackCount) {
-                    val f = ex.getTrackFormat(i)
-                    if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                        ex.selectTrack(i)
-                        audioExtractor = ex
-                        audioFormat = f
-                        break
-                    }
-                }
-            } catch (e: Exception) {
-                // No usable audio; continue with video only.
-            }
-            if (audioExtractor == null) runCatching { ex.release() }
-        }
-
         var encoder: Mp4Encoder? = null
         var egl: EglCore? = null
         var encSurface: EGLSurface? = null
         var quad: Quad? = null
         var decoder: FrameDecoder? = null
         var renderer: BlurRenderer? = null
+        var previewReader: PreviewReader? = null
         var success = false
 
         try {
-            val enc = Mp4Encoder(outFile, w, h, info.fps, info.bitrate, info.rotation, audioFormat)
+            log.d("Export started: input=$uri output=${outFile.absolutePath}")
+            log.d("Params: blur=$blurAmount sensitivity=$sensitivity samples=$samples")
+            log.d(
+                "Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} " +
+                    "(API ${Build.VERSION.SDK_INT}), ABIs=${Build.SUPPORTED_ABIS.joinToString()}"
+            )
+
+            step = "init NativeFlow engine"
+            ensureEngine(log)
+
+            step = "probe video (MediaExtractor)"
+            val info = probe(context, uri, countFrames = true)
+            val w = info.width
+            val h = info.height
+            logVideoInfo(log, info)
+
+            step = "prepare output file"
+            outFile.absoluteFile.parentFile?.mkdirs()
+            if (outFile.exists()) outFile.delete()
+
+            step = "open audio track"
+            run {
+                val ex = MediaExtractor()
+                try {
+                    ex.setDataSource(context, uri, null)
+                    for (i in 0 until ex.trackCount) {
+                        val f = ex.getTrackFormat(i)
+                        if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                            ex.selectTrack(i)
+                            audioExtractor = ex
+                            audioFormat = f
+                            log.d("Audio track #$i found, will be copied untouched: $f")
+                            break
+                        }
+                    }
+                    if (audioExtractor == null) log.d("No audio track; exporting video only")
+                } catch (e: Exception) {
+                    // No usable audio; continue with video only.
+                    log.w("Audio extractor setup failed; exporting video only.\n${Log.getStackTraceString(e)}")
+                }
+                if (audioExtractor == null) runCatching { ex.release() }
+            }
+
+            step = "create AVC encoder + muxer"
+            val enc = Mp4Encoder(outFile, w, h, info.fps, info.bitrate, info.rotation, audioFormat, log)
             encoder = enc
-            val core = EglCore(recordable = true, surfaceType = EGL14.EGL_WINDOW_BIT)
+
+            step = "create EGL context"
+            val core = EglCore(recordable = true, surfaceType = EGL14.EGL_WINDOW_BIT, log = log)
             egl = core
+
+            step = "create encoder EGL window surface"
             val surf = core.createWindowSurface(enc.inputSurface)
             encSurface = surf
             core.makeCurrent(surf)
+            logGlInfo(log, w, h)
 
+            step = "create GL resources (quad, blur shader, decoder)"
             val q = Quad(); quad = q
-            val dec = FrameDecoder(context, uri, info, q, -1L); decoder = dec
+            val dec = FrameDecoder(context, uri, info, q, -1L, log); decoder = dec
             val rend = BlurRenderer(context, w, h, q); renderer = rend
+            log.d("Blur shader (fullscreen.vert + rsmb_vector_blur.frag) compiled and linked")
+            val reader = try {
+                PreviewReader(w, h, PREVIEW_MAX_DIM)
+            } catch (t: Throwable) {
+                log.e("Live preview unavailable (could not create preview FBO); export continues without it", t)
+                null
+            }
+            previewReader = reader
+            if (reader != null) log.d("Live preview enabled: ${reader.outW}x${reader.outH}")
             val vectors = FloatArray(w * h * 4)
 
+            step = "decode first frame"
             var prev: VideoFrame? = null
             var curr = VideoFrame(w, h)
             if (!dec.readNext(curr)) throw IllegalStateException("Video contains no decodable frames")
+            step = "decode second frame"
             var next = VideoFrame(w, h)
             var hasNext = dec.readNext(next)
+
+            var total = when {
+                info.frameCount > 0 -> info.frameCount
+                info.durationUs > 0L -> max(1, (info.durationUs / 1_000_000.0 * info.fps).roundToInt())
+                else -> 0
+            }
+            log.d("Frames to process: ${if (total > 0) total.toString() else "unknown"}")
+
+            var progressOk = reportProgress(onProgress, 0, progressText(0, total, 0), log)
+            var previewEnabled = reader != null
+            var framesSincePreview = 0
+            var lastPreviewMs = 0L
+            var flowMs = 0L
+            var renderMs = 0L
 
             while (true) {
                 checkActive()
                 val p = prev ?: curr
                 val n = if (hasNext) next else curr
+                val isLast = !hasNext
 
+                step = "optical flow (NativeFlow.computeBidirectionalVectors)"
+                val t0 = SystemClock.elapsedRealtime()
                 NativeFlow.computeBidirectionalVectors(p.gray, curr.gray, n.gray, w, h, sensitivity, vectors)
-                rend.draw(curr.rgba, vectors, blurAmount, samples)
+                val t1 = SystemClock.elapsedRealtime()
 
+                step = "GL render (rsmb_vector_blur.frag)"
+                rend.draw(curr.rgba, vectors, blurAmount, samples)
+                val t2 = SystemClock.elapsedRealtime()
+                flowMs = t1 - t0
+                renderMs = t2 - t1
+                if (frameNo == 0) drainGlErrors(log, "first frame render")
+
+                // Live preview: read back what the shader just rendered, BEFORE eglSwapBuffers.
+                framesSincePreview++
+                if (reader != null && previewEnabled &&
+                    (frameNo == 0 || isLast ||
+                        framesSincePreview >= PREVIEW_EVERY_N_FRAMES ||
+                        t2 - lastPreviewMs >= PREVIEW_MIN_INTERVAL_MS)
+                ) {
+                    step = "live preview readback (glReadPixels)"
+                    try {
+                        val bmp = reader.capture(info.rotation)
+                        onFramePreview(bmp)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        // A preview problem must never break the export itself.
+                        previewEnabled = false
+                        log.e("Live preview disabled after failure at frame ${frameNo + 1}; export continues", t)
+                        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+                    }
+                    framesSincePreview = 0
+                    lastPreviewMs = SystemClock.elapsedRealtime()
+                }
+
+                step = "encode (present frame + drain encoder)"
                 core.setPresentationTime(surf, curr.ptsUs * 1000L)
                 core.swapBuffers(surf)
                 enc.drain(false)
 
-                if (info.durationUs > 0) {
-                    onProgress((curr.ptsUs.toFloat() / info.durationUs.toFloat()).coerceIn(0f, 0.99f))
+                frameNo++
+                if (total in 1 until frameNo) {
+                    log.w("Decoder produced more frames than the container reported ($total); extending total to $frameNo")
+                    total = frameNo
+                }
+                val percent = when {
+                    total > 0 -> ((frameNo * 100L) / total).toInt()
+                    info.durationUs > 0L -> ((curr.ptsUs * 100L) / info.durationUs).toInt()
+                    else -> 0
+                }.coerceIn(0, 99) // 100 is only reported once the file is finalised
+                if (progressOk) {
+                    progressOk = reportProgress(onProgress, percent, progressText(frameNo, total, percent), log)
+                }
+
+                if (frameNo == 1 || frameNo % 30 == 0) {
+                    val elapsed = max(1L, SystemClock.elapsedRealtime() - startMs)
+                    log.d(
+                        "Frame $frameNo / ${if (total > 0) total.toString() else "?"} " +
+                            "(flow=${flowMs}ms, render=${renderMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
+                    )
                 }
 
                 if (!hasNext) break
+                step = "decode next frame (after $frameNo rendered)"
                 val recycled = prev ?: VideoFrame(w, h)
                 prev = curr
                 curr = next
@@ -196,27 +356,55 @@ object VideoBlurProcessor {
                 hasNext = dec.readNext(next)
             }
 
+            step = "finalize video (drain encoder, end of stream)"
+            if (progressOk) progressOk = reportProgress(onProgress, 99, "Finalizing (Frame $frameNo / $frameNo)", log)
             enc.drain(true)
+            step = "copy audio track"
             audioExtractor?.let { enc.copyAudio(it) }
-            onProgress(1f)
             success = true
+
+            if (total != frameNo && info.frameCount > 0) {
+                log.w("Container reported ${info.frameCount} video samples but $frameNo frames were rendered")
+            }
+            if (progressOk) reportProgress(onProgress, 100, progressText(frameNo, frameNo, 100), log)
+            val seconds = (SystemClock.elapsedRealtime() - startMs) / 1000f
+            log.d(
+                "Export complete: $frameNo frames in ${"%.1f".format(Locale.US, seconds)} s " +
+                    "(${"%.1f".format(Locale.US, frameNo / max(seconds, 0.001f))} fps avg)"
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) {
+                log.d("Export cancelled during step '$step' after $frameNo rendered frame(s)")
+                throw t
+            }
+            log.e(
+                "EXPORT FAILED during step '$step' after $frameNo rendered frame(s): " +
+                    "${t.javaClass.name}: ${t.message}",
+                t
+            )
+            throw asException(t, "Export (step '$step')")
         } finally {
-            runCatching { renderer?.release() }
-            runCatching { decoder?.release() }
-            runCatching { quad?.release() }
+            releaseQuietly(log, "live preview reader") { previewReader?.release() }
+            releaseQuietly(log, "blur renderer") { renderer?.release() }
+            releaseQuietly(log, "frame decoder") { decoder?.release() }
+            releaseQuietly(log, "quad") { quad?.release() }
             val e = egl
             if (e != null) {
-                encSurface?.let { runCatching { e.destroySurface(it) } }
-                runCatching { e.release() }
+                releaseQuietly(log, "encoder EGL surface") { encSurface?.let { e.destroySurface(it) } }
+                releaseQuietly(log, "EGL core") { e.release() }
             }
-            runCatching { encoder?.release() }
-            runCatching { audioExtractor?.release() }
-            if (!success) runCatching { outFile.delete() }
+            releaseQuietly(log, "encoder + muxer") { encoder?.release() }
+            releaseQuietly(log, "audio extractor") { audioExtractor?.release() }
+            if (!success) {
+                runCatching { outFile.delete() }
+                log.d("Export did not complete; partial output file deleted")
+            }
+            log.d("Export resources released")
         }
     }
 
     // ---------------------------------------------------------------------------------------
-    // Single frame preview
+    // Single frame preview (3 frames via MediaMetadataRetriever -> NativeFlow -> GL FBO)
     // ---------------------------------------------------------------------------------------
 
     private fun renderPreview(
@@ -226,86 +414,325 @@ object VideoBlurProcessor {
         blurAmount: Float,
         sensitivity: Float,
         samples: Int,
+        log: DiagLog,
         checkActive: () -> Unit
     ): Bitmap {
-        val info = probe(context, uri)
-        val w = info.width
-        val h = info.height
-        val targetUs = positionMs.coerceAtLeast(0L) * 1000L
-        val frameUs = (1_000_000f / info.fps).toLong()
-        // Seek one frame early so a keyframe at the target still has a previous neighbour.
-        val seekUs = (targetUs - frameUs).coerceAtLeast(0L)
-
+        var step = "init"
+        val startMs = SystemClock.elapsedRealtime()
+        val retriever = MediaMetadataRetriever()
+        val ownedBitmaps = ArrayList<Bitmap>(3)
         var egl: EglCore? = null
         var pbuffer: EGLSurface? = null
         var quad: Quad? = null
-        var decoder: FrameDecoder? = null
         var renderer: BlurRenderer? = null
+        var target: OffscreenTarget? = null
 
         try {
-            val core = EglCore(recordable = false, surfaceType = EGL14.EGL_PBUFFER_BIT)
+            log.d("Preview requested: position=${positionMs}ms blur=$blurAmount sensitivity=$sensitivity samples=$samples")
+
+            step = "init NativeFlow engine"
+            ensureEngine(log)
+
+            step = "probe video (MediaExtractor)"
+            val info = probe(context, uri, countFrames = false)
+            logVideoInfo(log, info)
+
+            // frameStepMs = (1000 / fps) with a 16 ms floor; kept in microseconds for precision.
+            val frameStepUs = max((1_000_000f / info.fps).toLong(), 16_000L)
+            val targetUs = positionMs.coerceAtLeast(0L) * 1000L
+            log.d(
+                "Preview timing: fps=${"%.3f".format(Locale.US, info.fps)} frameStep=${frameStepUs / 1000}ms " +
+                    "prev=${((targetUs - frameStepUs).coerceAtLeast(0L)) / 1000}ms curr=${targetUs / 1000}ms " +
+                    "next=${(targetUs + frameStepUs) / 1000}ms"
+            )
+
+            step = "open MediaMetadataRetriever"
+            retriever.setDataSource(context, uri)
+
+            // Very large sources are decoded pre-scaled (API 27+) to keep the scrub preview fast and OOM-safe.
+            val uprightW = if (info.rotation == 90 || info.rotation == 270) info.height else info.width
+            val uprightH = if (info.rotation == 90 || info.rotation == 270) info.width else info.height
+            val longEdge = max(uprightW, uprightH)
+            var reqW = 0
+            var reqH = 0
+            if (longEdge > SCRUB_SOURCE_MAX_DIM && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val s = SCRUB_SOURCE_MAX_DIM.toFloat() / longEdge.toFloat()
+                reqW = max(2, (uprightW * s).roundToInt() and 1.inv())
+                reqH = max(2, (uprightH * s).roundToInt() and 1.inv())
+                log.d("Preview source ${uprightW}x$uprightH is large; requesting scaled frames ${reqW}x$reqH")
+            }
+
+            step = "grab current frame (MediaMetadataRetriever.OPTION_CLOSEST)"
+            val currBmp = grabFrame(retriever, targetUs, reqW, reqH, log, "curr")
+                ?: throw IllegalStateException("MediaMetadataRetriever returned no frame at $positionMs ms")
+            ownedBitmaps.add(currBmp)
+            checkActive()
+
+            step = "grab previous frame"
+            val prevBmp = grabNeighbour(retriever, targetUs, frameStepUs, -1, currBmp, reqW, reqH, log, "prev")
+            if (prevBmp != null) ownedBitmaps.add(prevBmp)
+            checkActive()
+
+            step = "grab next frame"
+            val nextBmp = grabNeighbour(retriever, targetUs, frameStepUs, +1, currBmp, reqW, reqH, log, "next")
+            if (nextBmp != null) ownedBitmaps.add(nextBmp)
+            checkActive()
+
+            val w = currBmp.width
+            val h = currBmp.height
+            log.d("Preview frames ready: ${w}x$h software ARGB_8888 (prev distinct=${prevBmp != null}, next distinct=${nextBmp != null})")
+
+            step = "extract pixels (software ARGB_8888 -> RGBA + grayscale)"
+            val px = IntArray(w * h)
+            val currFrame = VideoFrame(w, h)
+            fillFrameFromBitmap(currBmp, currFrame, px)
+            val prevFrame = if (prevBmp != null) VideoFrame(w, h).also { fillFrameFromBitmap(prevBmp, it, px) } else currFrame
+            val nextFrame = if (nextBmp != null) VideoFrame(w, h).also { fillFrameFromBitmap(nextBmp, it, px) } else currFrame
+            checkActive()
+
+            step = "create EGL context"
+            val core = EglCore(recordable = false, surfaceType = EGL14.EGL_PBUFFER_BIT, log = log)
             egl = core
-            val surf = core.createPbufferSurface(w, h)
+            step = "create pbuffer surface"
+            val surf = core.createPbufferSurface(1, 1) // rendering goes to the FBO below
             pbuffer = surf
             core.makeCurrent(surf)
+            logGlInfo(log, w, h)
 
+            step = "create GL resources (quad, blur shader, FBO)"
             val q = Quad(); quad = q
-            val dec = FrameDecoder(context, uri, info, q, seekUs); decoder = dec
             val rend = BlurRenderer(context, w, h, q); renderer = rend
+            val tgt = OffscreenTarget(w, h); target = tgt
+            checkActive()
 
-            var prev: VideoFrame? = null
-            var curr = VideoFrame(w, h)
-            if (!dec.readNext(curr)) throw IllegalStateException("Could not decode a frame at $positionMs ms")
-            var next = VideoFrame(w, h)
-            var hasNext = dec.readNext(next)
-
-            // Advance until curr is the last frame with pts <= target.
-            while (hasNext && next.ptsUs <= targetUs) {
-                checkActive()
-                val recycled = prev ?: VideoFrame(w, h)
-                prev = curr
-                curr = next
-                next = recycled
-                hasNext = dec.readNext(next)
-            }
-
-            val p = prev ?: curr
-            val n = if (hasNext) next else curr
+            step = "optical flow (NativeFlow.computeBidirectionalVectors)"
             val vectors = FloatArray(w * h * 4)
-            NativeFlow.computeBidirectionalVectors(p.gray, curr.gray, n.gray, w, h, sensitivity, vectors)
-            rend.draw(curr.rgba, vectors, blurAmount, samples)
+            val t0 = SystemClock.elapsedRealtime()
+            NativeFlow.computeBidirectionalVectors(prevFrame.gray, currFrame.gray, nextFrame.gray, w, h, sensitivity, vectors)
+            val flowMs = SystemClock.elapsedRealtime() - t0
+            checkActive()
 
-            // Read back (bottom-up) and flip into a top-down bitmap.
+            step = "GL render (rsmb_vector_blur.frag -> FBO)"
+            rend.draw(currFrame.rgba, vectors, blurAmount, samples, tgt)
+
+            step = "glReadPixels"
             val readBuf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
-            GL.glReadPixels(0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, readBuf)
-            val raw = ByteArray(w * h * 4)
-            readBuf.position(0)
-            readBuf.get(raw)
-            val flipped = ByteArray(raw.size)
-            val rowBytes = w * 4
-            for (y in 0 until h) {
-                System.arraycopy(raw, (h - 1 - y) * rowBytes, flipped, y * rowBytes, rowBytes)
-            }
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(flipped))
+            tgt.readPixels(readBuf)
+            drainGlErrors(log, "preview render + readback")
 
-            return if (info.rotation != 0) {
-                val m = Matrix().apply { postRotate(info.rotation.toFloat()) }
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, w, h, m, true)
-                if (rotated !== bmp) bmp.recycle()
-                rotated
-            } else bmp
+            step = "build preview bitmap"
+            val result = bottomUpRgbaToBitmap(readBuf, w, h)
+            log.d(
+                "Preview rendered: ${w}x$h at ${positionMs}ms (flow=${flowMs}ms, total=${SystemClock.elapsedRealtime() - startMs}ms)"
+            )
+            return result
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.e(
+                "PREVIEW FAILED during step '$step' at ${positionMs}ms: ${t.javaClass.name}: ${t.message}",
+                t
+            )
+            throw asException(t, "Preview (step '$step')")
         } finally {
-            runCatching { renderer?.release() }
-            runCatching { decoder?.release() }
-            runCatching { quad?.release() }
+            releaseQuietly(log, "preview FBO") { target?.release() }
+            releaseQuietly(log, "preview blur renderer") { renderer?.release() }
+            releaseQuietly(log, "preview quad") { quad?.release() }
             val e = egl
             if (e != null) {
-                pbuffer?.let { runCatching { e.destroySurface(it) } }
-                runCatching { e.release() }
+                releaseQuietly(log, "preview pbuffer surface") { pbuffer?.let { e.destroySurface(it) } }
+                releaseQuietly(log, "preview EGL core") { e.release() }
+            }
+            releaseQuietly(log, "MediaMetadataRetriever") { retriever.release() }
+            for (b in ownedBitmaps) {
+                if (!b.isRecycled) runCatching { b.recycle() }
             }
         }
+    }
+
+    /**
+     * Fetches the frame closest to [timeUs] and immediately converts it to a software ARGB_8888 bitmap
+     * (MediaMetadataRetriever can hand out HARDWARE bitmaps whose pixels cannot be read).
+     */
+    private fun grabFrame(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        scaledW: Int,
+        scaledH: Int,
+        log: DiagLog,
+        label: String
+    ): Bitmap? {
+        val t = timeUs.coerceAtLeast(0L)
+        val raw: Bitmap = (
+            if (scaledW > 0 && scaledH > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST, scaledW, scaledH)
+            } else {
+                retriever.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST)
+            }
+            ) ?: run {
+            log.w("MediaMetadataRetriever returned null for $label frame at ${t / 1000}ms")
+            return null
+        }
+        try {
+            log.d("Grabbed $label frame @${t / 1000}ms: ${raw.width}x${raw.height} config=${raw.config}")
+            return raw.copy(Bitmap.Config.ARGB_8888, false)
+                ?: throw IllegalStateException(
+                    "Bitmap.copy(ARGB_8888) returned null for $label frame (source config=${raw.config}, ${raw.width}x${raw.height})"
+                )
+        } finally {
+            if (!raw.isRecycled) raw.recycle()
+        }
+    }
+
+    /**
+     * Finds the frame one step [direction] (-1 / +1) away from [centreUs]. If OPTION_CLOSEST snaps back to
+     * the very same frame as [reference] (scrub position between two frames), walks further out, up to
+     * [SCRUB_MAX_NEIGHBOUR_ATTEMPTS] steps. Returns null when there is no distinct neighbour (start / end
+     * of the video, or a static scene), in which case the caller reuses the current frame (zero motion).
+     */
+    private fun grabNeighbour(
+        retriever: MediaMetadataRetriever,
+        centreUs: Long,
+        stepUs: Long,
+        direction: Int,
+        reference: Bitmap,
+        scaledW: Int,
+        scaledH: Int,
+        log: DiagLog,
+        label: String
+    ): Bitmap? {
+        for (attempt in 1..SCRUB_MAX_NEIGHBOUR_ATTEMPTS) {
+            val rawT = centreUs + direction.toLong() * attempt * stepUs
+            val b = grabFrame(retriever, rawT.coerceAtLeast(0L), scaledW, scaledH, log, label) ?: continue
+            var candidate = b
+            if (candidate.width != reference.width || candidate.height != reference.height) {
+                val resized = Bitmap.createScaledBitmap(candidate, reference.width, reference.height, true)
+                if (resized !== candidate) candidate.recycle()
+                candidate = resized
+            }
+            if (!candidate.sameAs(reference)) return candidate
+            candidate.recycle()
+            if (rawT <= 0L) break // nothing earlier than the first frame
+        }
+        log.d("No distinct $label frame found; using the current frame (zero motion on that side)")
+        return null
+    }
+
+    /**
+     * Converts a top-down software bitmap into the pipeline's GL bottom-up layout:
+     * RGBA bytes (alpha forced to 255) plus Rec.601 luma, using the same integer formula as the decoder.
+     */
+    private fun fillFrameFromBitmap(bmp: Bitmap, dst: VideoFrame, px: IntArray) {
+        val w = bmp.width
+        val h = bmp.height
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        val rgba = dst.rgba
+        val gray = dst.gray
+        val row = ByteArray(w * 4)
+        rgba.clear()
+        for (y in 0 until h) {
+            val dstRow = h - 1 - y
+            val src = y * w
+            val grayBase = dstRow * w
+            var o = 0
+            for (x in 0 until w) {
+                val c = px[src + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                row[o] = r.toByte()
+                row[o + 1] = g.toByte()
+                row[o + 2] = b.toByte()
+                row[o + 3] = 0xFF.toByte()
+                gray[grayBase + x] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
+                o += 4
+            }
+            rgba.position(dstRow * w * 4)
+            rgba.put(row)
+        }
+        rgba.position(0)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Small shared helpers
+    // ---------------------------------------------------------------------------------------
+
+    private fun progressText(done: Int, total: Int, percent: Int): String =
+        if (total > 0) "Frame $done / $total ($percent%)" else "Frame $done ($percent%)"
+
+    /** Returns false if the callback threw (it is then not called again for this run). */
+    private fun reportProgress(cb: (Int, String) -> Unit, percent: Int, text: String, log: DiagLog): Boolean =
+        try {
+            cb(percent, text)
+            true
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            log.e("onProgress callback threw; further progress updates are disabled", t)
+            false
+        }
+
+    private fun releaseQuietly(log: DiagLog, what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            log.w("Releasing $what failed:\n${Log.getStackTraceString(t)}")
+        }
+    }
+
+    private fun asException(t: Throwable, what: String): Exception =
+        if (t is Exception) t else RuntimeException("$what failed: ${t.javaClass.simpleName}: ${t.message}", t)
+
+    private fun logGlInfo(log: DiagLog, w: Int, h: Int) {
+        val maxTex = IntArray(1)
+        GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE, maxTex, 0)
+        log.d(
+            "GL: vendor=${GL.glGetString(GL.GL_VENDOR)}, renderer=${GL.glGetString(GL.GL_RENDERER)}, " +
+                "version=${GL.glGetString(GL.GL_VERSION)}, GLSL=${GL.glGetString(GL.GL_SHADING_LANGUAGE_VERSION)}, " +
+                "maxTextureSize=${maxTex[0]}"
+        )
+        if (maxTex[0] > 0) {
+            check(max(w, h) <= maxTex[0]) {
+                "Frame ${w}x$h exceeds this GPU's maximum texture size (${maxTex[0]})"
+            }
+        }
+    }
+
+    /** Drains and logs pending GL errors. Returns true if there was at least one. */
+    private fun drainGlErrors(log: DiagLog?, where: String): Boolean {
+        var any = false
+        var guard = 0
+        while (guard++ < 16) {
+            val e = GL.glGetError()
+            if (e == GL.GL_NO_ERROR) break
+            any = true
+            log?.w("GL error 0x${Integer.toHexString(e)} after $where")
+        }
+        return any
+    }
+
+    /** Bottom-up RGBA bytes (GL readback order) -> top-down software ARGB_8888 bitmap. */
+    private fun bottomUpRgbaToBitmap(src: ByteBuffer, w: Int, h: Int): Bitmap {
+        val rowBytes = w * 4
+        val out = ByteBuffer.allocate(w * h * 4)
+        val row = ByteArray(rowBytes)
+        for (y in 0 until h) {
+            src.position((h - 1 - y) * rowBytes)
+            src.get(row, 0, rowBytes)
+            out.put(row)
+        }
+        out.position(0)
+        src.position(0)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(out)
+        bmp.setHasAlpha(false)
+        return bmp
+    }
+
+    private fun rotateBitmap(bmp: Bitmap, degrees: Int): Bitmap {
+        if (degrees % 360 == 0) return bmp
+        val m = Matrix().apply { postRotate(degrees.toFloat()) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated !== bmp) bmp.recycle()
+        return rotated
     }
 
     // ---------------------------------------------------------------------------------------
@@ -320,10 +747,16 @@ object VideoBlurProcessor {
         val rotation: Int,
         val fps: Float,
         val bitrate: Int,
-        val durationUs: Long
+        val durationUs: Long,
+        /** Exact number of video samples in the container (0 if not counted). */
+        val frameCount: Int,
+        val colorDump: String,
+        val formatDump: String
     )
 
-    private fun probe(context: Context, uri: Uri): VideoInfo {
+    private class SampleScan(val fps: Float?, val count: Int)
+
+    private fun probe(context: Context, uri: Uri, countFrames: Boolean): VideoInfo {
         val ex = MediaExtractor()
         try {
             ex.setDataSource(context, uri, null)
@@ -343,7 +776,8 @@ object VideoBlurProcessor {
             val height = format.getInteger(MediaFormat.KEY_HEIGHT)
 
             ex.selectTrack(track)
-            val fps = (estimateFps(ex) ?: format.frameRateOrNull() ?: 30f).let { if (it > 0f) it else 30f }
+            val scan = scanSamples(ex, countFrames)
+            val fps = (scan.fps ?: format.frameRateOrNull() ?: 30f).let { if (it > 0f) it else 30f }
 
             var rotation: Int? = null
             val retriever = MediaMetadataRetriever()
@@ -369,10 +803,45 @@ object VideoBlurProcessor {
                 format.getLong(MediaFormat.KEY_DURATION)
             } else 0L
 
-            return VideoInfo(track, mime, width, height, ((rot % 360) + 360) % 360, fps, bitrate, duration)
+            return VideoInfo(
+                track, mime, width, height, ((rot % 360) + 360) % 360, fps, bitrate, duration,
+                scan.count, describeColor(format), format.toString()
+            )
         } finally {
             runCatching { ex.release() }
         }
+    }
+
+    private fun logVideoInfo(log: DiagLog, info: VideoInfo) {
+        val swap = info.rotation == 90 || info.rotation == 270
+        log.d(
+            "Video: ${info.width}x${info.height} coded (${if (swap) "${info.height}x${info.width}" else "${info.width}x${info.height}"} " +
+                "upright), rotation=${info.rotation} deg, mime=${info.mime}"
+        )
+        log.d(
+            "Detected FPS: ${"%.3f".format(Locale.US, info.fps)}, duration=${info.durationUs / 1000} ms, " +
+                "source bitrate=${info.bitrate} bps, video samples=${if (info.frameCount > 0) info.frameCount.toString() else "not counted"}"
+        )
+        log.d("Source color info: ${info.colorDump}")
+        log.d("Source track format: ${info.formatDump}")
+    }
+
+    private fun describeColor(format: MediaFormat): String {
+        fun intKey(k: String): String =
+            if (!format.containsKey(k)) "unspecified" else try {
+                format.getInteger(k).toString()
+            } catch (e: Exception) {
+                "?"
+            }
+        val colorFormat = if (format.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+            try {
+                "0x" + Integer.toHexString(format.getInteger(MediaFormat.KEY_COLOR_FORMAT))
+            } catch (e: Exception) {
+                "?"
+            }
+        } else "unspecified (decoded straight to a Surface)"
+        return "colorFormat=$colorFormat, colorStandard=${intKey("color-standard")}, " +
+            "colorRange=${intKey("color-range")}, colorTransfer=${intKey("color-transfer")}"
     }
 
     private fun MediaFormat.frameRateOrNull(): Float? {
@@ -384,20 +853,28 @@ object VideoBlurProcessor {
         }
     }
 
-    /** Average frame rate from the first sample timestamps (track must already be selected). */
-    private fun estimateFps(ex: MediaExtractor): Float? {
-        val times = ArrayList<Long>()
-        while (times.size < 120) {
+    /**
+     * Walks the selected track's samples (track must already be selected). The average frame rate is
+     * estimated from the first 120 sample timestamps; with [countAll] every sample is counted, which
+     * gives the exact frame total used for exact progress percentages.
+     */
+    private fun scanSamples(ex: MediaExtractor, countAll: Boolean): SampleScan {
+        val firstTimes = ArrayList<Long>(120)
+        var count = 0
+        while (true) {
             val t = ex.sampleTime
             if (t < 0) break
-            times.add(t)
+            count++
+            if (firstTimes.size < 120) firstTimes.add(t) else if (!countAll) break
             if (!ex.advance()) break
         }
-        if (times.size < 2) return null
-        times.sort()
-        val span = times.last() - times.first()
-        if (span <= 0L) return null
-        return (times.size - 1) * 1_000_000f / span
+        var fps: Float? = null
+        if (firstTimes.size >= 2) {
+            firstTimes.sort()
+            val span = firstTimes.last() - firstTimes.first()
+            if (span > 0L) fps = (firstTimes.size - 1) * 1_000_000f / span
+        }
+        return SampleScan(fps, count)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -518,6 +995,96 @@ void main() {
     }
 
     // ---------------------------------------------------------------------------------------
+    // Offscreen render targets (FBO + RGBA8 texture) used for preview readback
+    // ---------------------------------------------------------------------------------------
+
+    private class OffscreenTarget(val width: Int, val height: Int) {
+        val fbo: Int
+        private val texture: Int
+
+        init {
+            texture = createStorageTexture(width, height, GL.GL_RGBA8, GL.GL_LINEAR)
+            val ids = IntArray(1)
+            GL.glGenFramebuffers(1, ids, 0)
+            fbo = ids[0]
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
+            GL.glFramebufferTexture2D(
+                GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, texture, 0
+            )
+            val status = GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            check(status == GL.GL_FRAMEBUFFER_COMPLETE) {
+                "Offscreen ${width}x$height framebuffer incomplete (status=0x${Integer.toHexString(status)})"
+            }
+        }
+
+        fun bind() {
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
+            GL.glViewport(0, 0, width, height)
+        }
+
+        /** glReadPixels of the whole target into [dst] (bottom-up RGBA8). */
+        fun readPixels(dst: ByteBuffer) {
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo)
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            dst.clear()
+            GL.glReadPixels(0, 0, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, dst)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+        }
+
+        fun release() {
+            GL.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+            GL.glDeleteTextures(1, intArrayOf(texture), 0)
+        }
+    }
+
+    /**
+     * Cheap live-preview readback for the export: after the shader has drawn into the encoder surface
+     * (and before eglSwapBuffers) the frame is blitted down to a small FBO and read with glReadPixels,
+     * so the readback costs a few hundred KB instead of a full-resolution stall.
+     */
+    private class PreviewReader(private val srcW: Int, private val srcH: Int, maxDim: Int) {
+        val outW: Int
+        val outH: Int
+        private val target: OffscreenTarget
+        private val buffer: ByteBuffer
+
+        init {
+            val scale = min(1f, maxDim.toFloat() / max(srcW, srcH).toFloat())
+            outW = max(2, (srcW * scale).roundToInt())
+            outH = max(2, (srcH * scale).roundToInt())
+            target = OffscreenTarget(outW, outH)
+            buffer = ByteBuffer.allocateDirect(outW * outH * 4).order(ByteOrder.nativeOrder())
+        }
+
+        /** Must run on the GL thread with the encoder surface current, after drawing. Returns an upright bitmap. */
+        fun capture(rotationDegrees: Int): Bitmap {
+            drainGlErrors(null, "before preview capture") // clear stale errors so we only report our own
+            try {
+                GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, 0)
+                GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER, target.fbo)
+                GL.glBlitFramebuffer(
+                    0, 0, srcW, srcH, 0, 0, outW, outH,
+                    GL.GL_COLOR_BUFFER_BIT, GL.GL_LINEAR
+                )
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, target.fbo)
+                GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+                buffer.clear()
+                GL.glReadPixels(0, 0, outW, outH, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, buffer)
+            } finally {
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            }
+            val err = GL.glGetError()
+            check(err == GL.GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)} during preview blit/readback" }
+            return rotateBitmap(bottomUpRgbaToBitmap(buffer, outW, outH), rotationDegrees)
+        }
+
+        fun release() {
+            target.release()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Blur renderer (frame N only + RGBA16F motion vectors)
     // ---------------------------------------------------------------------------------------
 
@@ -535,10 +1102,23 @@ void main() {
         private val vectorBuf: FloatBuffer =
             ByteBuffer.allocateDirect(w * h * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
-        /** Draws the blurred [rgba] frame into the currently bound EGL surface (framebuffer 0). */
-        fun draw(rgba: ByteBuffer, vectors: FloatArray, blurAmount: Float, samples: Int) {
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
-            GL.glViewport(0, 0, w, h)
+        /**
+         * Draws the blurred [rgba] frame. With [target] == null it renders into the currently bound EGL
+         * surface (framebuffer 0, used by the encoder); otherwise into the given offscreen FBO.
+         */
+        fun draw(
+            rgba: ByteBuffer,
+            vectors: FloatArray,
+            blurAmount: Float,
+            samples: Int,
+            target: OffscreenTarget? = null
+        ) {
+            if (target != null) {
+                target.bind()
+            } else {
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+                GL.glViewport(0, 0, w, h)
+            }
             GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
 
             GL.glActiveTexture(GL.GL_TEXTURE0)
@@ -576,21 +1156,22 @@ void main() {
         uri: Uri,
         info: VideoInfo,
         private val quad: Quad,
-        startUs: Long
+        startUs: Long,
+        private val log: DiagLog
     ) {
         private val width = info.width
         private val height = info.height
         private val extractor = MediaExtractor()
-        private val codec: MediaCodec
+        private lateinit var codec: MediaCodec
         private val frameThread = HandlerThread("rsmb-frame-callbacks")
-        private val surfaceTexture: SurfaceTexture
-        private val outputSurface: Surface
-        private val oesTexture: Int
-        private val oesProgram: Int
-        private val locOes: Int
-        private val locMatrix: Int
-        private val fbo: Int
-        private val fboTexture: Int
+        private lateinit var surfaceTexture: SurfaceTexture
+        private lateinit var outputSurface: Surface
+        private var oesTexture = 0
+        private var oesProgram = 0
+        private var locOes = 0
+        private var locMatrix = 0
+        private var fbo = 0
+        private var fboTexture = 0
         private val frameSemaphore = Semaphore(0)
         private val stMatrix = FloatArray(16)
         private val bufferInfo = MediaCodec.BufferInfo()
@@ -599,6 +1180,16 @@ void main() {
         private var outputDone = false
 
         init {
+            try {
+                setup(context, uri, info, startUs)
+            } catch (t: Throwable) {
+                log.w("Decoder setup failed (mime=${info.mime}, ${info.width}x${info.height}); releasing partial resources")
+                release()
+                throw t
+            }
+        }
+
+        private fun setup(context: Context, uri: Uri, info: VideoInfo, startUs: Long) {
             extractor.setDataSource(context, uri, null)
             extractor.selectTrack(info.trackIndex)
             val format = extractor.getTrackFormat(info.trackIndex)
@@ -642,17 +1233,22 @@ void main() {
             outputSurface = Surface(surfaceTexture)
 
             codec = MediaCodec.createDecoderByType(info.mime)
+            log.d("Decoder created: ${runCatching { codec.name }.getOrDefault("?")} for ${info.mime}")
             codec.configure(format, outputSurface, null, 0)
             codec.start()
+            val outFormat = runCatching { codec.outputFormat.toString() }.getOrDefault("not available yet")
+            log.d("Decoder started (surface output). Output format: $outFormat")
         }
 
         /** Decodes the next frame (presentation order) into [dst]. Returns false at end of stream. */
         fun readNext(dst: VideoFrame): Boolean {
+            var lastActivity = SystemClock.elapsedRealtime()
             while (!outputDone) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(0)
                     if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
+                        val buf = codec.getInputBuffer(inIdx)
+                            ?: throw IllegalStateException("Decoder input buffer $inIdx is null")
                         val size = extractor.readSampleData(buf, 0)
                         if (size < 0) {
                             codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -661,11 +1257,13 @@ void main() {
                             codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
                             extractor.advance()
                         }
+                        lastActivity = SystemClock.elapsedRealtime()
                     }
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 if (outIdx >= 0) {
+                    lastActivity = SystemClock.elapsedRealtime()
                     val eos = bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     val render = bufferInfo.size > 0
                     val pts = bufferInfo.presentationTimeUs
@@ -675,6 +1273,14 @@ void main() {
                         captureFrame(dst, pts)
                         return true
                     }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    lastActivity = SystemClock.elapsedRealtime()
+                    log.d("Decoder output format changed: ${codec.outputFormat}")
+                } else if (SystemClock.elapsedRealtime() - lastActivity > DECODER_STALL_TIMEOUT_MS) {
+                    throw IllegalStateException(
+                        "Decoder stalled: no input accepted or output produced for ${DECODER_STALL_TIMEOUT_MS} ms " +
+                            "(inputDone=$inputDone, codec=${runCatching { codec.name }.getOrDefault("?")})"
+                    )
                 }
             }
             return false
@@ -717,11 +1323,14 @@ void main() {
             dst.ptsUs = ptsUs
         }
 
+        /** Safe to call at any point, including after a partially failed construction. */
         fun release() {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
-            runCatching { outputSurface.release() }
-            runCatching { surfaceTexture.release() }
+            if (::codec.isInitialized) {
+                runCatching { codec.stop() }
+                runCatching { codec.release() }
+            }
+            if (::outputSurface.isInitialized) runCatching { outputSurface.release() }
+            if (::surfaceTexture.isInitialized) runCatching { surfaceTexture.release() }
             runCatching { frameThread.quitSafely() }
             runCatching { extractor.release() }
             runCatching {
@@ -743,30 +1352,58 @@ void main() {
         fps: Float,
         bitrate: Int,
         rotation: Int,
-        private val audioFormat: MediaFormat?
+        private val audioFormat: MediaFormat?,
+        private val log: DiagLog
     ) {
         private val codec: MediaCodec
+        private val muxer: MediaMuxer
         val inputSurface: Surface
-        private val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         private val bufferInfo = MediaCodec.BufferInfo()
         private var videoTrack = -1
         private var audioTrack = -1
         private var muxerStarted = false
+        private var videoSamples = 0
 
         init {
-            muxer.setOrientationHint(if (rotation % 90 == 0) ((rotation % 360) + 360) % 360 else 0)
+            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val m = try {
+                MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            } catch (t: Throwable) {
+                runCatching { c.release() }
+                throw t
+            }
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-            format.setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            val surface: Surface = try {
+                m.setOrientationHint(if (rotation % 90 == 0) ((rotation % 360) + 360) % 360 else 0)
+                format.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                )
+                format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                format.setInteger(MediaFormat.KEY_FRAME_RATE, fps.roundToInt().coerceIn(1, 240))
+                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val s = c.createInputSurface()
+                c.start()
+                s
+            } catch (t: Throwable) {
+                log.w(
+                    "Encoder setup failed (encoder=${runCatching { c.name }.getOrDefault("?")}, format=$format); " +
+                        "releasing encoder and muxer"
+                )
+                runCatching { c.release() }
+                runCatching { m.release() }
+                throw t
+            }
+            codec = c
+            muxer = m
+            inputSurface = surface
+            log.d(
+                "Encoder started: ${runCatching { c.name }.getOrDefault("?")} (${MediaFormat.MIMETYPE_VIDEO_AVC}) " +
+                    "${width}x$height @ ${fps.roundToInt().coerceIn(1, 240)} fps, $bitrate bps, " +
+                    "colorFormat=0x${Integer.toHexString(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)} (Surface), " +
+                    "I-frame interval=1 s, orientation hint=${if (rotation % 90 == 0) ((rotation % 360) + 360) % 360 else 0} deg"
             )
-            format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps.roundToInt().coerceIn(1, 240))
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = codec.createInputSurface()
-            codec.start()
         }
 
         fun drain(endOfStream: Boolean) {
@@ -789,9 +1426,13 @@ void main() {
                             buf.position(bufferInfo.offset)
                             buf.limit(bufferInfo.offset + bufferInfo.size)
                             muxer.writeSampleData(videoTrack, buf, bufferInfo)
+                            videoSamples++
                         }
                         codec.releaseOutputBuffer(idx, false)
-                        if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                        if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                            if (endOfStream) log.d("Encoder reached end of stream ($videoSamples video samples muxed)")
+                            return
+                        }
                     }
                 }
             }
@@ -799,13 +1440,20 @@ void main() {
 
         private fun startMuxer(videoFormat: MediaFormat) {
             check(!muxerStarted) { "Encoder output format changed twice" }
+            log.d("Encoder output format: $videoFormat")
             videoTrack = muxer.addTrack(videoFormat)
             val af = audioFormat
             if (af != null) {
-                audioTrack = try { muxer.addTrack(af) } catch (e: Exception) { -1 }
+                audioTrack = try {
+                    muxer.addTrack(af)
+                } catch (e: Exception) {
+                    log.w("Muxer rejected the audio track; output will have no audio.\n${Log.getStackTraceString(e)}")
+                    -1
+                }
             }
             muxer.start()
             muxerStarted = true
+            log.d("Muxer started (video track=$videoTrack, audio track=$audioTrack)")
         }
 
         /** Copies the original compressed audio samples untouched (original timestamps). */
@@ -817,6 +1465,7 @@ void main() {
             } else 1 shl 20
             val buf = ByteBuffer.allocateDirect(maxSize.coerceAtLeast(64 * 1024))
             val info = MediaCodec.BufferInfo()
+            var count = 0
             extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             while (true) {
                 buf.clear()
@@ -827,8 +1476,10 @@ void main() {
                 } else 0
                 info.set(0, size, extractor.sampleTime, flags)
                 muxer.writeSampleData(audioTrack, buf, info)
+                count++
                 extractor.advance()
             }
+            log.d("Audio copied: $count samples")
         }
 
         fun release() {
@@ -844,17 +1495,38 @@ void main() {
     // EGL (OpenGL ES 3.2 with 3.x fallback)
     // ---------------------------------------------------------------------------------------
 
-    private class EglCore(recordable: Boolean, surfaceType: Int) {
-        private val display: EGLDisplay
-        private var context: EGLContext
+    private class EglCore(recordable: Boolean, surfaceType: Int, log: DiagLog) {
+        private val display: EGLDisplay = initDisplay(log)
         private val config: EGLConfig
+        private val context: EGLContext
 
         init {
-            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            check(display != EGL14.EGL_NO_DISPLAY) { "No EGL display" }
-            val version = IntArray(2)
-            check(EGL14.eglInitialize(display, version, 0, version, 1)) { "eglInitialize failed" }
+            val built = try {
+                createConfigAndContext(recordable, surfaceType, log)
+            } catch (t: Throwable) {
+                runCatching { EGL14.eglTerminate(display) }
+                throw t
+            }
+            config = built.first
+            context = built.second
+        }
 
+        private fun initDisplay(log: DiagLog): EGLDisplay {
+            val d = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            check(d != EGL14.EGL_NO_DISPLAY) { "No EGL display" }
+            val version = IntArray(2)
+            check(EGL14.eglInitialize(d, version, 0, version, 1)) {
+                "eglInitialize failed (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+            }
+            log.d("EGL ${version[0]}.${version[1]} initialised")
+            return d
+        }
+
+        private fun createConfigAndContext(
+            recordable: Boolean,
+            surfaceType: Int,
+            log: DiagLog
+        ): Pair<EGLConfig, EGLContext> {
             val attribs = mutableListOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
@@ -873,26 +1545,38 @@ void main() {
             val num = IntArray(1)
             check(
                 EGL14.eglChooseConfig(display, attribs.toIntArray(), 0, configs, 0, 1, num, 0) && num[0] > 0
-            ) { "No suitable EGL config" }
-            config = configs[0]!!
+            ) { "No suitable EGL config (recordable=$recordable, surfaceType=0x${Integer.toHexString(surfaceType)})" }
+            val chosen = configs[0]!!
 
             var ctx = EGL14.eglCreateContext(
-                display, config, EGL14.EGL_NO_CONTEXT,
+                display, chosen, EGL14.EGL_NO_CONTEXT,
                 intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, 0x30FB /* MINOR_VERSION */, 2, EGL14.EGL_NONE), 0
             )
             if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) {
+                log.w(
+                    "OpenGL ES 3.2 context unavailable (EGL error 0x${Integer.toHexString(EGL14.eglGetError())}); " +
+                        "falling back to ES 3.0"
+                )
                 ctx = EGL14.eglCreateContext(
-                    display, config, EGL14.EGL_NO_CONTEXT,
+                    display, chosen, EGL14.EGL_NO_CONTEXT,
                     intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0
                 )
+                if (ctx != null && ctx != EGL14.EGL_NO_CONTEXT) log.d("OpenGL ES 3.0 context created (3.2 not available)")
+            } else {
+                log.d("OpenGL ES 3.2 context created")
             }
-            check(ctx != null && ctx != EGL14.EGL_NO_CONTEXT) { "Could not create an OpenGL ES 3.x context" }
-            context = ctx
+            val created = ctx
+            check(created != null && created != EGL14.EGL_NO_CONTEXT) {
+                "Could not create an OpenGL ES 3.x context (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+            }
+            return Pair(chosen, created)
         }
 
         fun createWindowSurface(surface: Surface): EGLSurface {
             val s = EGL14.eglCreateWindowSurface(display, config, surface, intArrayOf(EGL14.EGL_NONE), 0)
-            check(s != null && s != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }
+            check(s != null && s != EGL14.EGL_NO_SURFACE) {
+                "eglCreateWindowSurface failed (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+            }
             return s
         }
 
@@ -901,12 +1585,16 @@ void main() {
                 display, config,
                 intArrayOf(EGL14.EGL_WIDTH, w, EGL14.EGL_HEIGHT, h, EGL14.EGL_NONE), 0
             )
-            check(s != null && s != EGL14.EGL_NO_SURFACE) { "eglCreatePbufferSurface failed" }
+            check(s != null && s != EGL14.EGL_NO_SURFACE) {
+                "eglCreatePbufferSurface failed (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+            }
             return s
         }
 
         fun makeCurrent(surface: EGLSurface) {
-            check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent failed" }
+            check(EGL14.eglMakeCurrent(display, surface, surface, context)) {
+                "eglMakeCurrent failed (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+            }
         }
 
         fun setPresentationTime(surface: EGLSurface, nanos: Long) {
@@ -914,7 +1602,9 @@ void main() {
         }
 
         fun swapBuffers(surface: EGLSurface) {
-            check(EGL14.eglSwapBuffers(display, surface)) { "eglSwapBuffers failed" }
+            check(EGL14.eglSwapBuffers(display, surface)) {
+                "eglSwapBuffers failed (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})"
+            }
         }
 
         fun destroySurface(surface: EGLSurface) {
@@ -927,6 +1617,47 @@ void main() {
             EGL14.eglDestroyContext(display, context)
             EGL14.eglReleaseThread()
             EGL14.eglTerminate(display)
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Diagnostics
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Timestamped diagnostic sink: every line goes to the caller's `onLog` as "[HH:mm:ss.SSS] message"
+     * and to logcat (tag "OpenVectorBlur"). A throwing `onLog` can never break the pipeline.
+     */
+    private class DiagLog(private val sink: (String) -> Unit) {
+        private val format = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+        private var sinkBroken = false
+
+        fun d(message: String) {
+            Log.d(TAG, message)
+            emit(message)
+        }
+
+        fun w(message: String) {
+            Log.w(TAG, message)
+            emit("WARN: $message")
+        }
+
+        /** Logs [message] followed by the full `Log.getStackTraceString(t)`. */
+        fun e(message: String, t: Throwable) {
+            val trace = Log.getStackTraceString(t)
+            Log.e(TAG, message, t)
+            emit("ERROR: $message\n$trace")
+        }
+
+        @Synchronized
+        private fun emit(line: String) {
+            if (sinkBroken) return
+            try {
+                sink("[${format.format(Date())}] $line")
+            } catch (t: Throwable) {
+                sinkBroken = true
+                Log.w(TAG, "onLog callback threw; further diagnostics go to logcat only", t)
+            }
         }
     }
 }

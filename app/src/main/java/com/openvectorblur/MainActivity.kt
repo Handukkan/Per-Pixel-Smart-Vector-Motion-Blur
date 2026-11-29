@@ -5,12 +5,14 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -56,6 +58,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var selectButton: MaterialButton
     private lateinit var exportButton: MaterialButton
     private lateinit var progress: LinearProgressIndicator
+    private lateinit var progressText: TextView
+    private lateinit var logView: TextView
+    private val logBuffer = StringBuilder()
 
     private var videoUri: Uri? = null
     private var durationMs: Long = 0L
@@ -198,6 +203,24 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = 12.dp() })
 
+        progressText = TextView(this).apply {
+            setTextColor(onSurface)
+            text = ""
+            visibility = View.GONE
+        }
+        content.addView(progressText, labelParams(top = 6.dp()))
+
+        logView = TextView(this).apply {
+            setTextColor(onSurfaceVariant)
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+            setBackgroundColor(surfaceVariant)
+            setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
+            text = "Diagnostics log will appear here."
+        }
+        content.addView(logView, labelParams(top = 12.dp()))
+
         val scroll = ScrollView(this).apply { isFillViewport = true }
         scroll.addView(content, ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -258,6 +281,15 @@ class MainActivity : AppCompatActivity() {
         Snackbar.make(root, message, Snackbar.LENGTH_LONG).show()
     }
 
+    /** Thread-safe: VideoBlurProcessor calls onLog from its worker thread. */
+    private fun appendLog(line: String) {
+        runOnUiThread {
+            logBuffer.append(line).append('\n')
+            if (logBuffer.length > 30_000) logBuffer.delete(0, logBuffer.length - 24_000)
+            logView.text = logBuffer
+        }
+    }
+
     // ------------------------------------------------------------------------------------
     // Video selection + preview
     // ------------------------------------------------------------------------------------
@@ -308,7 +340,8 @@ class MainActivity : AppCompatActivity() {
             if (!immediate) delay(150) // debounce while scrubbing
             try {
                 val bmp = VideoBlurProcessor.renderSinglePreviewFrame(
-                    this@MainActivity, uri, position, blur, sensitivity, samples
+                    this@MainActivity, uri, position, blur, sensitivity, samples,
+                    onLog = { line -> appendLog(line) }
                 )
                 preview.setImageBitmap(bmp)
             } catch (e: CancellationException) {
@@ -346,24 +379,38 @@ class MainActivity : AppCompatActivity() {
         setControlsEnabled(true)
         progress.visibility = View.VISIBLE
         progress.setProgressCompat(0, false)
+        progressText.visibility = View.VISIBLE
+        progressText.text = "Starting export..."
+        logBuffer.setLength(0)
+        logView.text = ""
 
         lifecycleScope.launch {
             val temp = File(cacheDir, "rsmb_export_${System.currentTimeMillis()}.mp4")
             try {
                 VideoBlurProcessor.processVideo(
-                    this@MainActivity, uri, temp, blur, sensitivity, samples
-                ) { fraction ->
-                    runOnUiThread {
-                        progress.setProgressCompat((fraction * 100f).roundToInt().coerceIn(0, 100), true)
-                    }
-                }
+                    this@MainActivity, uri, temp, blur, sensitivity, samples,
+                    onProgress = { percent, status ->
+                        runOnUiThread {
+                            progress.setProgressCompat(percent.coerceIn(0, 100), true)
+                            progressText.text = status
+                        }
+                    },
+                    onFramePreview = { bmp ->
+                        // Live frame straight from the shader; the bitmap is ours to keep.
+                        runOnUiThread { preview.setImageBitmap(bmp) }
+                    },
+                    onLog = { line -> appendLog(line) }
+                )
                 val saved = withContext(Dispatchers.IO) { saveToGallery(temp) }
                 progress.setProgressCompat(100, true)
                 snack("Saved to Movies/OpenVectorBlur: $saved")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                snack("Export failed: ${e.message ?: e.javaClass.simpleName}")
+                // The processor already logged the failing step + full stack trace via onLog.
+                Log.e("OpenVectorBlur", "Export failed", e)
+                progressText.text = "Export failed: ${e.message ?: e.javaClass.simpleName}"
+                snack("Export failed: ${e.message ?: e.javaClass.simpleName} (see log below)")
             } finally {
                 withContext(Dispatchers.IO) { runCatching { temp.delete() } }
                 exporting = false
