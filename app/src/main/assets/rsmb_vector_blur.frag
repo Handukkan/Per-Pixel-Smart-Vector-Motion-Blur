@@ -13,8 +13,9 @@ void main() {
     vec4 centerColor = texture(uCurrentFrame, vUv);
     vec4 vecData = texture(uMotionVectors, vUv);
 
-    vec2 vFwd = vecData.rg * uBlurAmount * 0.5;
-    vec2 vBack = vecData.ba * uBlurAmount * 0.5;
+    vec2 invResolution = 1.0 / vec2(textureSize(uCurrentFrame, 0));
+    vec2 vFwd = vecData.rg * invResolution * uBlurAmount * 0.5;
+    vec2 vBack = vecData.ba * invResolution * uBlurAmount * 0.5;
 
     if (dot(vFwd, vFwd) + dot(vBack, vBack) < 1e-7 || uSamples <= 0) {
         fragColor = texture(uCurrentFrame, vUv);
