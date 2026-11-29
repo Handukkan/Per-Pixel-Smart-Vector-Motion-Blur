@@ -15,7 +15,8 @@ void main() {
 
     vec2 pxToUv = 1.0 / vec2(textureSize(uCurrentFrame, 0));
 
-    // OpenCV returns pixels, not UV coordinates.
+    // NativeFlow returns displacement in pixels.
+    // Convert it to UV coordinates before tracing.
     vec2 vFwd = vecData.rg * pxToUv * uBlurAmount * 0.5;
     vec2 vBack = vecData.ba * pxToUv * uBlurAmount * 0.5;
 
@@ -36,25 +37,33 @@ void main() {
         float t = float(i) * invSamples;
 
         vec2 uvF = vUv + vFwd * t;
+
         if (uvF.x >= 0.0 && uvF.x <= 1.0 &&
             uvF.y >= 0.0 && uvF.y <= 1.0) {
             vec2 sampleFwd =
                 texture(uMotionVectors, uvF).rg;
-            float wF = exp(
-                -length(sampleFwd - centerFwd) * 0.25
-            );
+
+            float difference =
+                length(sampleFwd - centerFwd);
+
+            float wF = exp(-difference * 0.25);
+
             accum += texture(uCurrentFrame, uvF) * wF;
             totalWeight += wF;
         }
 
         vec2 uvB = vUv - vBack * t;
+
         if (uvB.x >= 0.0 && uvB.x <= 1.0 &&
             uvB.y >= 0.0 && uvB.y <= 1.0) {
             vec2 sampleBack =
                 texture(uMotionVectors, uvB).ba;
-            float wB = exp(
-                -length(sampleBack - centerBack) * 0.25
-            );
+
+            float difference =
+                length(sampleBack - centerBack);
+
+            float wB = exp(-difference * 0.25);
+
             accum += texture(uCurrentFrame, uvB) * wB;
             totalWeight += wB;
         }
