@@ -1,8 +1,13 @@
-# OpenVectorBlur
+
+<p align="center">
+  <img src="logo/logo.svg" width="160" alt="OpenVectorBlur logo">
+</p>
+
+<h1 align="center">OpenVectorBlur</h1>
 
 **Per-pixel smart vector motion blur for Android.**
 
-OpenVectorBlur adds realistic motion blur to videos you already shot. It estimates how every pixel moves between frames (optical flow), then blurs each pixel along its own motion path in an OpenGL ES shader. The result is an RSMB-style (ReelSmart Motion Blur) look, processed entirely on-device.
+Stand as **Open-Source Vector Motion Blur**. OpenVectorBlur adds realistic motion blur to videos you already shot. It estimates how every pixel moves between frames (optical flow), then blurs each pixel along its own motion path in an OpenGL ES shader. The result is an RSMB-style (ReelSmart Motion Blur) look, processed entirely on-device.
 
 ## Features
 
