@@ -3,13 +3,15 @@
 #include <algorithm>   // std::clamp (requires C++17), std::min, std::max
 #include <cmath>       // std::isfinite, std::sqrt, std::exp, std::fabs
 #include <cstdint>
+#include <cstring>     // std::memcmp
 #include <exception>
 #include <mutex>
 #include <vector>
 
 #include <opencv2/core.hpp>
-#include <opencv2/imgproc.hpp>   // Sobel, boxFilter (used for the texture mask)
-#include <opencv2/video.hpp>     // cv::DISOpticalFlow
+#include <opencv2/core/utility.hpp>   // cv::parallel_for_
+#include <opencv2/imgproc.hpp>        // resize, Sobel, boxFilter
+#include <opencv2/video.hpp>          // cv::DISOpticalFlow
 
 using cv::Mat;
 
@@ -20,30 +22,89 @@ static cv::Ptr<cv::DISOpticalFlow> disFlow;   // guarded by flowMutex
 // Tunables
 // ---------------------------------------------------------------------------
 
+// SPEED -----------------------------------------------------------------------
+
+// DIS runs on frames scaled by this factor, and the flow is upscaled again
+// (vectors multiplied accordingly), so everything after that is unchanged.
+// 0.5 is roughly 4x less work for DIS. Large motions also become smaller in
+// pixels, which DIS handles better. Set to 1.0 for full-resolution flow.
+static constexpr float kFlowScale = 0.5f;
+
+// DIS quality knobs. 0 = keep the PRESET_MEDIUM value (fastest).
+// Raising them helps fast motion but slows the flow step a lot.
+// With kFlowScale = 0.5 you can afford e.g. 24 / 8.
+static constexpr int kDisGradientIters    = 0;
+static constexpr int kDisVariationalIters = 0;
+
+// Vectors shorter than this are left as they are by the smoothing step
+// (they would come out ~unchanged anyway, and most of a static background
+// falls under it, so this skips most of the work).
+static constexpr float kSkipSmoothPx = 0.5f;
+
+// QUALITY ---------------------------------------------------------------------
+
 // Forward-backward check: allowed squared error = thresh^2 + kRelTol * (|f|^2 + |r|^2).
 static constexpr float kRelTol = 0.01f;
 
 // Vectors longer than this fraction of the larger frame side are treated as broken.
 static constexpr float kMaxMagFrac = 0.25f;
 
-static constexpr int kRadius = 2;   // smoothing radius
+// Smoothing: slow pixels use a small window, fast pixels a larger one.
+static constexpr int   kRadius      = 2;
+static constexpr int   kRadiusFast  = 4;
+static constexpr float kFastSpeedPx = 16.0f;
 
-// Global-motion (camera) fallback.
-// Rejected pixels (occlusions, flat areas, bad flow) get the camera's motion
-// instead of (0, 0). Set to false to get the previous behaviour.
+// If only one direction passed the consistency check, borrow the negated
+// vector of the other one.
+static constexpr bool kUseCrossFill = true;
+
+// Global-motion (camera) fallback for pixels that are still rejected.
 static constexpr bool  kUseGlobalFallback = true;
 static constexpr int   kRansacIters       = 96;
-static constexpr int   kMinSamples        = 100;    // need at least this many reliable points
-static constexpr float kMinInlierFrac     = 0.30f;  // camera must explain >= 30 % of them
-static constexpr float kInlierTolPx       = 1.5f;   // inlier tolerance (pixels) ...
-static constexpr float kInlierTolRel      = 0.05f;  // ... plus 5 % of the predicted speed
-// Mean Sobel magnitude over a 9x9 window (Sobel 3x3 gives ~8x the per-pixel
-// slope, so 16 is roughly 2 gray levels per pixel). Below this the area is
-// "flat" and its flow is not trusted for estimating the camera model.
+static constexpr int   kMinSamples        = 100;
+static constexpr float kMinInlierFrac     = 0.30f;
+static constexpr float kInlierTolPx       = 1.5f;
+static constexpr float kInlierTolRel      = 0.05f;
 static constexpr float kTextureThresh     = 16.0f;
 
 static void throwJava(JNIEnv* env, const char* cls, const char* msg) {
     if (jclass c = env->FindClass(cls)) env->ThrowNew(c, msg);
+}
+
+// ---------------------------------------------------------------------------
+// Flow cache
+// ---------------------------------------------------------------------------
+//
+// The raw DIS flows do not depend on sensitivity / blur / samples, only on the
+// three frames. Two cases are reused:
+//   1) Same three frames as the last call (a slider moved): all 4 flows reused.
+//   2) The window slid forward by one frame (export, playback): 2 of the 4
+//      flows were already computed by the previous call and are reused.
+// Everything is stored at the (small) flow resolution to keep memory low.
+struct FlowCache {
+    bool valid = false;
+    Mat prev, curr, next;                    // small gray frames of the last call
+    Mat fwd, back, fwdCheck, backCheck;      // raw small flows of the last call
+};
+static FlowCache cache;   // guarded by flowMutex
+
+static bool sameBytes(const Mat& a, const Mat& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a.size() != b.size() || a.type() != b.type()) return false;
+    if (!a.isContinuous() || !b.isContinuous()) return false;
+    return std::memcmp(a.data, b.data, a.total() * a.elemSize()) == 0;
+}
+
+// Upscales a CV_32FC2 flow to w x h and scales the vectors to match.
+static Mat upscaleFlow(const Mat& small, int w, int h) {
+    if (small.cols == w && small.rows == h) return small;
+    Mat full;
+    cv::resize(small, full, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
+    cv::multiply(full,
+                 cv::Scalar(static_cast<double>(w) / small.cols,
+                            static_cast<double>(h) / small.rows),
+                 full);
+    return full;
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +145,7 @@ static inline bool sampleFlowBilinear(const Mat& m, float x, float y, float& rx,
 // If |f(p) + r| is too large the vector is unreliable.
 //   out   : the flow, with unreliable vectors zeroed
 //   valid : 255 where the vector passed, 0 where it was rejected
+// Rows are processed in parallel.
 static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
                               float maxMag2, Mat& out, Mat& valid) {
     CV_Assert(flow.type() == CV_32FC2 && check.type() == CV_32FC2);
@@ -96,34 +158,64 @@ static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
     const int h = flow.rows;
     const float thresh2 = thresh * thresh;
 
-    for (int y = 0; y < h; ++y) {
-        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
-        cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
-        uchar* v = valid.ptr<uchar>(y);
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+            cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
+            uchar* v = valid.ptr<uchar>(y);
 
-        for (int x = 0; x < w; ++x) {
-            const float fx = f[x][0];
-            const float fy = f[x][1];
+            for (int x = 0; x < w; ++x) {
+                const float fx = f[x][0];
+                const float fy = f[x][1];
 
-            if (!std::isfinite(fx) || !std::isfinite(fy)) continue;
+                if (!std::isfinite(fx) || !std::isfinite(fy)) continue;
 
-            const float f2 = fx * fx + fy * fy;
-            if (f2 > maxMag2) continue;
+                const float f2 = fx * fx + fy * fy;
+                if (f2 > maxMag2) continue;
 
-            float rx, ry;
-            if (!sampleFlowBilinear(check, static_cast<float>(x) + fx,
-                                           static_cast<float>(y) + fy, rx, ry)) {
-                continue;   // points outside the frame
+                float rx, ry;
+                if (!sampleFlowBilinear(check, static_cast<float>(x) + fx,
+                                               static_cast<float>(y) + fy, rx, ry)) {
+                    continue;   // points outside the frame
+                }
+
+                const float ex = fx + rx;
+                const float ey = fy + ry;
+                const float e2 = ex * ex + ey * ey;
+                const float r2 = rx * rx + ry * ry;
+
+                if (e2 <= thresh2 + kRelTol * (f2 + r2)) {
+                    o[x] = cv::Vec2f(fx, fy);
+                    v[x] = 255;
+                }
             }
+        }
+    });
+}
 
-            const float ex = fx + rx;
-            const float ey = fy + ry;
-            const float e2 = ex * ex + ey * ey;
-            const float r2 = rx * rx + ry * ry;
+// Cross-fill between the two directions: under roughly linear motion the
+// backward vector is the negative of the forward one. When one direction fails
+// (e.g. a disoccluded pixel) and the other is fine, the good one is mirrored.
+static void crossFill(Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid) {
+    CV_Assert(fwd.size() == back.size());
 
-            if (e2 <= thresh2 + kRelTol * (f2 + r2)) {
-                o[x] = cv::Vec2f(fx, fy);
-                v[x] = 255;
+    for (int y = 0; y < fwd.rows; ++y) {
+        cv::Vec2f* f = fwd.ptr<cv::Vec2f>(y);
+        cv::Vec2f* b = back.ptr<cv::Vec2f>(y);
+        uchar* fv = fwdValid.ptr<uchar>(y);
+        uchar* bv = backValid.ptr<uchar>(y);
+
+        for (int x = 0; x < fwd.cols; ++x) {
+            const bool fOk = fv[x] != 0;
+            const bool bOk = bv[x] != 0;
+            if (fOk == bOk) continue;
+
+            if (!fOk) {
+                f[x] = cv::Vec2f(-b[x][0], -b[x][1]);
+                fv[x] = 255;
+            } else {
+                b[x] = cv::Vec2f(-f[x][0], -f[x][1]);
+                bv[x] = 255;
             }
         }
     }
@@ -137,8 +229,6 @@ static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
 //   fx = a0*u + a1*v + a2
 //   fy = b0*u + b1*v + b2
 // where u = (x - cx) / s, v = (y - cy) / s, s = max(w, h) / 2.
-// Covers pans, zooms and roll. Written by hand so no extra OpenCV module
-// (calib3d) is needed.
 struct GlobalMotion {
     bool ok = false;
     double a[3] = {0.0, 0.0, 0.0};
@@ -222,7 +312,7 @@ static GlobalMotion estimateGlobalMotion(const Mat& flow, const Mat& valid, cons
     const int n = static_cast<int>(pts.size());
     if (n < kMinSamples) return g;
 
-    // Small deterministic xorshift RNG (same result every run, no <random> needed).
+    // Small deterministic xorshift RNG (same result every run).
     uint32_t rng = 0x9E3779B9u;
     auto next = [&rng]() {
         rng ^= rng << 13;
@@ -270,8 +360,6 @@ static GlobalMotion estimateGlobalMotion(const Mat& flow, const Mat& valid, cons
         }
     }
 
-    // The camera has to explain a good share of the reliable vectors,
-    // otherwise there is no dominant global motion to fall back on.
     if (static_cast<float>(bestCount) < kMinInlierFrac * static_cast<float>(n)) return g;
 
     // Least-squares refit on the inliers (two passes).
@@ -334,73 +422,97 @@ static void fillRejectedWithGlobal(const GlobalMotion& g, Mat& flow, Mat& valid)
 // Edge-aware smoothing
 // ---------------------------------------------------------------------------
 
-// Smooths the *valid* vectors only.
+// Smooths the *valid* vectors only (rows in parallel).
 //  - Pixels still marked invalid stay (0, 0).
 //  - Valid zero vectors (static pixels) take part in the average.
 //  - Neighbours whose vector differs a lot from the centre's get a low weight,
 //    so foreground and background vectors are not blended across edges.
+//  - Fast pixels (> kFastSpeedPx) use a larger window.
+//  - Near-zero vectors (< kSkipSmoothPx) are copied as they are.
 static void smoothValidVectors(const Mat& in, const Mat& valid, Mat& out) {
     CV_Assert(in.type() == CV_32FC2 && valid.type() == CV_8UC1);
     CV_Assert(in.size() == valid.size());
 
     out = Mat::zeros(in.size(), CV_32FC2);
 
-    constexpr int kSize = 2 * kRadius + 1;
-    float spatial[kSize][kSize];
-    for (int ky = -kRadius; ky <= kRadius; ++ky) {
-        for (int kx = -kRadius; kx <= kRadius; ++kx) {
-            spatial[ky + kRadius][kx + kRadius] =
+    // Spatial kernels, computed once.
+    constexpr int kSlowSize = 2 * kRadius + 1;
+    constexpr int kFastSize = 2 * kRadiusFast + 1;
+    float tabSlow[kSlowSize * kSlowSize];
+    float tabFast[kFastSize * kFastSize];
+
+    for (int ky = -kRadius; ky <= kRadius; ++ky)
+        for (int kx = -kRadius; kx <= kRadius; ++kx)
+            tabSlow[(ky + kRadius) * kSlowSize + (kx + kRadius)] =
                 std::exp(-static_cast<float>(kx * kx + ky * ky) / 3.0f);
-        }
-    }
 
-    for (int y = 0; y < in.rows; ++y) {
-        const cv::Vec2f* inRow = in.ptr<cv::Vec2f>(y);
-        const uchar* validRow = valid.ptr<uchar>(y);
-        cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
+    for (int ky = -kRadiusFast; ky <= kRadiusFast; ++ky)
+        for (int kx = -kRadiusFast; kx <= kRadiusFast; ++kx)
+            tabFast[(ky + kRadiusFast) * kFastSize + (kx + kRadiusFast)] =
+                std::exp(-static_cast<float>(kx * kx + ky * ky) / 12.0f);
 
-        for (int x = 0; x < in.cols; ++x) {
-            if (!validRow[x]) continue;
+    const int rows = in.rows;
+    const int cols = in.cols;
 
-            const cv::Vec2f c = inRow[x];
-            const float cLen = std::sqrt(c[0] * c[0] + c[1] * c[1]);
+    cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const cv::Vec2f* inRow = in.ptr<cv::Vec2f>(y);
+            const uchar* validRow = valid.ptr<uchar>(y);
+            cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
 
-            const float s = 0.15f * cLen + 1.0f;
-            const float invS2 = 1.0f / (s * s);
+            for (int x = 0; x < cols; ++x) {
+                if (!validRow[x]) continue;
 
-            float sumX = 0.0f;
-            float sumY = 0.0f;
-            float weightSum = 0.0f;
+                const cv::Vec2f c = inRow[x];
+                const float cLen = std::sqrt(c[0] * c[0] + c[1] * c[1]);
 
-            for (int ky = -kRadius; ky <= kRadius; ++ky) {
-                const int yy = y + ky;
-                if (yy < 0 || yy >= in.rows) continue;
-
-                const cv::Vec2f* row = in.ptr<cv::Vec2f>(yy);
-                const uchar* vRow = valid.ptr<uchar>(yy);
-
-                for (int kx = -kRadius; kx <= kRadius; ++kx) {
-                    const int xx = x + kx;
-                    if (xx < 0 || xx >= in.cols) continue;
-                    if (!vRow[xx]) continue;
-
-                    const cv::Vec2f v = row[xx];
-                    const float dx = v[0] - c[0];
-                    const float dy = v[1] - c[1];
-
-                    const float range = 1.0f / (1.0f + (dx * dx + dy * dy) * invS2);
-                    const float weight = spatial[ky + kRadius][kx + kRadius] * range;
-
-                    sumX += v[0] * weight;
-                    sumY += v[1] * weight;
-                    weightSum += weight;
+                if (cLen < kSkipSmoothPx) {   // static pixel: nothing to smooth
+                    o[x] = c;
+                    continue;
                 }
-            }
 
-            // The centre pixel is valid and has weight 1, so weightSum > 0.
-            o[x] = cv::Vec2f(sumX / weightSum, sumY / weightSum);
+                const bool fast = cLen > kFastSpeedPx;
+                const int rad = fast ? kRadiusFast : kRadius;
+                const int tabSize = 2 * rad + 1;
+                const float* tab = fast ? tabFast : tabSlow;
+
+                const float s = 0.15f * cLen + 1.0f;
+                const float invS2 = 1.0f / (s * s);
+
+                float sumX = 0.0f;
+                float sumY = 0.0f;
+                float weightSum = 0.0f;
+
+                for (int ky = -rad; ky <= rad; ++ky) {
+                    const int yy = y + ky;
+                    if (yy < 0 || yy >= rows) continue;
+
+                    const cv::Vec2f* row = in.ptr<cv::Vec2f>(yy);
+                    const uchar* vRow = valid.ptr<uchar>(yy);
+
+                    for (int kx = -rad; kx <= rad; ++kx) {
+                        const int xx = x + kx;
+                        if (xx < 0 || xx >= cols) continue;
+                        if (!vRow[xx]) continue;
+
+                        const cv::Vec2f v = row[xx];
+                        const float dx = v[0] - c[0];
+                        const float dy = v[1] - c[1];
+
+                        const float range = 1.0f / (1.0f + (dx * dx + dy * dy) * invS2);
+                        const float weight = tab[(ky + rad) * tabSize + (kx + rad)] * range;
+
+                        sumX += v[0] * weight;
+                        sumY += v[1] * weight;
+                        weightSum += weight;
+                    }
+                }
+
+                // The centre pixel is valid and has weight 1, so weightSum > 0.
+                o[x] = cv::Vec2f(sumX / weightSum, sumY / weightSum);
+            }
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +526,11 @@ Java_com_openvectorblur_NativeFlow_initEngine(JNIEnv* env, jobject) {
     try {
         std::lock_guard<std::mutex> lock(flowMutex);
         disFlow = cv::DISOpticalFlow::create(cv::DISOpticalFlow::PRESET_MEDIUM);
+        if (kDisGradientIters > 0)
+            disFlow->setGradientDescentIterations(kDisGradientIters);
+        if (kDisVariationalIters > 0)
+            disFlow->setVariationalRefinementIterations(kDisVariationalIters);
+        cache = FlowCache();   // settings may have changed: drop cached flows
     } catch (const std::exception& e) {
         throwJava(env, "java/lang/RuntimeException", e.what());
     }
@@ -461,13 +578,68 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         env->GetByteArrayRegion(nextArr, 0, static_cast<jsize>(px), reinterpret_cast<jbyte*>(nextGray.data));
         if (env->ExceptionCheck()) return;   // JNI already queued the exception
 
-        // All outputs are CV_32FC2 (x, y per pixel). They start empty, so DIS
+        // --- Optical flow at reduced resolution -------------------------------
+        const bool scaled = kFlowScale < 0.999f;
+        const int sw = scaled ? std::min(width,  std::max(32, cvRound(static_cast<double>(width)  * kFlowScale))) : width;
+        const int sh = scaled ? std::min(height, std::max(32, cvRound(static_cast<double>(height) * kFlowScale))) : height;
+
+        Mat prevS, currS, nextS;
+        if (scaled) {
+            cv::resize(prevGray, prevS, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::resize(currGray, currS, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::resize(nextGray, nextS, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        } else {
+            prevS = prevGray;
+            currS = currGray;
+            nextS = nextGray;
+        }
+
+        // All flows are CV_32FC2 (x, y per pixel). Outputs start empty, so DIS
         // does not treat them as an initial flow.
-        Mat flowFwd, flowBack, flowFwdCheck, flowBackCheck;
-        disFlow->calc(currGray, nextGray, flowFwd);        // curr -> next
-        disFlow->calc(currGray, prevGray, flowBack);       // curr -> prev
-        disFlow->calc(nextGray, currGray, flowFwdCheck);   // next -> curr
-        disFlow->calc(prevGray, currGray, flowBackCheck);  // prev -> curr
+        Mat fwdS, backS, fwdCheckS, backCheckS;
+        bool reused = false;
+
+        if (cache.valid && sameBytes(cache.curr, currS) &&
+            sameBytes(cache.prev, prevS) && sameBytes(cache.next, nextS)) {
+            // Same three frames as last time: nothing to recompute.
+            fwdS = cache.fwd;
+            backS = cache.back;
+            fwdCheckS = cache.fwdCheck;
+            backCheckS = cache.backCheck;
+            reused = true;
+        } else if (cache.valid && sameBytes(cache.curr, prevS) && sameBytes(cache.next, currS)) {
+            // Window slid forward by one frame: the previous call already
+            // computed curr->prev (as its fwdCheck) and prev->curr (as its fwd).
+            backS = cache.fwdCheck;       // curr -> prev
+            backCheckS = cache.fwd;       // prev -> curr
+            cache.valid = false;
+            disFlow->calc(currS, nextS, fwdS);        // curr -> next
+            disFlow->calc(nextS, currS, fwdCheckS);   // next -> curr
+            reused = true;
+        }
+
+        if (!reused) {
+            cache.valid = false;
+            disFlow->calc(currS, nextS, fwdS);        // curr -> next
+            disFlow->calc(currS, prevS, backS);       // curr -> prev
+            disFlow->calc(nextS, currS, fwdCheckS);   // next -> curr
+            disFlow->calc(prevS, currS, backCheckS);  // prev -> curr
+        }
+
+        cache.prev = prevS;
+        cache.curr = currS;
+        cache.next = nextS;
+        cache.fwd = fwdS;
+        cache.back = backS;
+        cache.fwdCheck = fwdCheckS;
+        cache.backCheck = backCheckS;
+        cache.valid = true;
+
+        // Back to full resolution (vectors scaled to full-resolution pixels).
+        const Mat flowFwd       = upscaleFlow(fwdS,       width, height);
+        const Mat flowBack      = upscaleFlow(backS,      width, height);
+        const Mat flowFwdCheck  = upscaleFlow(fwdCheckS,  width, height);
+        const Mat flowBackCheck = upscaleFlow(backCheckS, width, height);
 
         // Placeholder mapping: higher sensitivity = stricter consistency check
         // (4.0 px tolerance at 0.0, 0.5 px at 1.0). Adjust to taste.
@@ -480,15 +652,23 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         consistencyFilter(flowFwd, flowFwdCheck, thresh, maxMag2, fwdOk, fwdValid);
         consistencyFilter(flowBack, flowBackCheck, thresh, maxMag2, backOk, backValid);
 
-        // Camera-motion fallback: estimate the dominant motion from the
-        // reliable, textured vectors and use it for rejected pixels.
+        // 1) Fit the camera model from *measured* vectors only (before any
+        //    filling), so borrowed or guessed vectors cannot bias it.
+        GlobalMotion gFwd, gBack;
         if (kUseGlobalFallback) {
             Mat texOk;
             buildTextureMask(currGray, texOk);
+            gFwd  = estimateGlobalMotion(fwdOk,  fwdValid,  texOk);
+            gBack = estimateGlobalMotion(backOk, backValid, texOk);
+        }
 
-            const GlobalMotion gFwd  = estimateGlobalMotion(fwdOk,  fwdValid,  texOk);
-            const GlobalMotion gBack = estimateGlobalMotion(backOk, backValid, texOk);
+        // 2) Borrow from the other direction where only one passed.
+        if (kUseCrossFill) {
+            crossFill(fwdOk, fwdValid, backOk, backValid);
+        }
 
+        // 3) Whatever is still rejected gets the camera's motion.
+        if (kUseGlobalFallback) {
             if (gFwd.ok)  fillRejectedWithGlobal(gFwd,  fwdOk,  fwdValid);
             if (gBack.ok) fillRejectedWithGlobal(gBack, backOk, backValid);
         }
@@ -510,6 +690,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         env->SetFloatArrayRegion(outArr, 0, static_cast<jsize>(px * 4),
                                  reinterpret_cast<const jfloat*>(merged.data));
     } catch (const std::exception& e) {   // also catches cv::Exception and bad_alloc
+        cache.valid = false;              // never keep a half-finished cache
         if (!env->ExceptionCheck())
             throwJava(env, "java/lang/RuntimeException", e.what());
     }
