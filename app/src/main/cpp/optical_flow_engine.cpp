@@ -67,6 +67,29 @@ static constexpr float kInlierTolPx       = 1.5f;
 static constexpr float kInlierTolRel      = 0.05f;
 static constexpr float kTextureThresh     = 16.0f;
 
+// FAST-MOTION RESCUE ------------------------------------------------------------
+// DIS cannot follow small objects that move far between frames: it returns the
+// background's motion for them (usually ~0), the forward-backward check agrees
+// with that wrong answer, and the object ends up with no blur. This pass finds
+// pixels the current flow does not explain, looks for where they went by block
+// matching at low resolution, and writes those vectors in. Costs almost nothing
+// on frames without such objects. Set kUseRescue = false to switch it off.
+static constexpr bool  kUseRescue        = true;
+static constexpr float kRescueScale      = 0.25f;  // matching resolution (fraction of the frame)
+static constexpr float kRescueBlurSigma  = 1.0f;   // keep ~1: unblurred, sub-pixel shifts ruin the match
+static constexpr float kRescueResThresh  = 8.0f;   // mean |diff| (0..255) above which a pixel is "unexplained"
+static constexpr int   kRescueTile       = 6;      // tile size at match resolution (objects much smaller than 4x this are missed)
+static constexpr int   kRescueTileStep   = 3;
+static constexpr float kRescueTileMinFrac= 0.30f;  // share of a tile that must be unexplained
+static constexpr float kRescueRangeFrac  = 0.20f;  // search radius, fraction of the larger frame side
+static constexpr int   kRescueMaxTiles   = 1000;   // cost cap; the most unexplained tiles are kept
+static constexpr int   kRescueMaxCands   = 96;     // max distinct motions handled per frame
+static constexpr float kRescueMaxRms     = 14.0f;  // accepted RMS error (gray levels) of a tile match
+static constexpr float kRescueMinStd     = 10.0f;  // tiles flatter than this cannot be matched reliably
+static constexpr float kRescueLabAbs     = 2.0f;   // per-pixel acceptance, x kRescueResThresh
+static constexpr float kRescueLabGain    = 0.9f;   // new vector must explain the pixel this much better
+static constexpr float kRescueMaxSuspect = 0.35f;  // more unexplained than this = scene cut / flash: skip
+
 static void throwJava(JNIEnv* env, const char* cls, const char* msg) {
     if (jclass c = env->FindClass(cls)) env->ThrowNew(c, msg);
 }
@@ -516,6 +539,333 @@ static void smoothValidVectors(const Mat& in, const Mat& valid, Mat& out) {
 }
 
 // ---------------------------------------------------------------------------
+// Fast-motion rescue
+// ---------------------------------------------------------------------------
+
+struct RescueTile  { int x, y; float energy; };
+struct RescueMatch { bool ok = false; float vx = 0.0f, vy = 0.0f, mse = 0.0f; };
+struct RescueCand  { float vx, vy; std::vector<cv::Point> tiles; };
+
+// Works at kRescueScale of the frame. fwd/back are full-resolution flows that
+// have already been filtered and filled; they are changed in place and the
+// rescued pixels are marked valid.
+//
+//  1. Warp next (and prev) with the current flow and compare with curr. Where
+//     the difference is large the flow does not explain the image.
+//  2. Cover those places with small tiles and find, by template matching in
+//     next, where each tile went. A match only counts if the same tile also
+//     matches in prev at the opposite offset (linear motion), which removes
+//     most chance matches.
+//  3. Tiles that found the same motion are merged into one candidate vector.
+//  4. Every candidate is tried on the pixels around the tiles that produced
+//     it. A pixel takes it if it explains both neighbouring frames clearly
+//     better than the current flow does. Backward vector = -forward vector.
+static void rescueFastMotion(const Mat& prevGray, const Mat& currGray, const Mat& nextGray,
+                             Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid) {
+    const int W = currGray.cols;
+    const int H = currGray.rows;
+    const int T = kRescueTile;
+    const int qw = cvRound(W * kRescueScale);
+    const int qh = cvRound(H * kRescueScale);
+    if (qw < 8 * T || qh < 8 * T) return;           // frame too small
+    const float sx = static_cast<float>(W) / qw;
+    const float sy = static_cast<float>(H) / qh;
+
+    // Low-resolution, slightly blurred gray frames.
+    auto prep = [&](const Mat& g) {
+        Mat s, f;
+        cv::resize(g, s, cv::Size(qw, qh), 0, 0, cv::INTER_AREA);
+        s.convertTo(f, CV_32F);
+        cv::GaussianBlur(f, f, cv::Size(0, 0), kRescueBlurSigma);
+        return f;
+    };
+    const Mat Pq = prep(prevGray);
+    const Mat Cq = prep(currGray);
+    const Mat Nq = prep(nextGray);
+
+    // Current flows at match resolution (vectors in match pixels).
+    Mat Ffq, Fbq;
+    cv::resize(fwd,  Ffq, cv::Size(qw, qh), 0, 0, cv::INTER_AREA);
+    cv::resize(back, Fbq, cv::Size(qw, qh), 0, 0, cv::INTER_AREA);
+    const cv::Scalar toQ(1.0 / sx, 1.0 / sy);
+    cv::multiply(Ffq, toQ, Ffq);
+    cv::multiply(Fbq, toQ, Fbq);
+
+    // Pixel coordinate grids.
+    Mat gx(qh, qw, CV_32F), gy(qh, qw, CV_32F);
+    for (int y = 0; y < qh; ++y) {
+        float* a = gx.ptr<float>(y);
+        float* b = gy.ptr<float>(y);
+        for (int x = 0; x < qw; ++x) { a[x] = static_cast<float>(x); b[x] = static_cast<float>(y); }
+    }
+
+    // |curr(p) - other(p + F(p))| box-filtered with a 5x5 and a 3x3 window.
+    // Pixels whose target lies outside the frame get 0 (nothing to compare).
+    auto residual = [&](const Mat& other, const Mat& F, Mat& r5, Mat& r3) {
+        Mat fc[2];
+        cv::split(F, fc);
+        Mat mx, my, warped, diff;
+        cv::add(gx, fc[0], mx);
+        cv::add(gy, fc[1], my);
+        cv::remap(other, warped, mx, my, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        cv::absdiff(Cq, warped, diff);
+        cv::boxFilter(diff, r5, -1, cv::Size(5, 5));
+        cv::boxFilter(diff, r3, -1, cv::Size(3, 3));
+
+        Mat c1, c2, c3, c4, inside, outside;
+        cv::compare(mx, 0.0, c1, cv::CMP_GE);
+        cv::compare(my, 0.0, c2, cv::CMP_GE);
+        cv::compare(mx, static_cast<double>(qw - 1), c3, cv::CMP_LE);
+        cv::compare(my, static_cast<double>(qh - 1), c4, cv::CMP_LE);
+        cv::bitwise_and(c1, c2, inside);
+        cv::bitwise_and(inside, c3, inside);
+        cv::bitwise_and(inside, c4, inside);
+        cv::bitwise_not(inside, outside);
+        r5.setTo(0, outside);
+        r3.setTo(0, outside);
+    };
+
+    Mat Rn5, Rn3, Rp5, Rp3, Rcur, Rlab;
+    residual(Nq, Ffq, Rn5, Rn3);
+    residual(Pq, Fbq, Rp5, Rp3);
+    cv::max(Rn5, Rp5, Rcur);     // used to find where to look
+    cv::max(Rn3, Rp3, Rlab);     // used to decide per pixel (same window as the candidates)
+
+    // Unexplained pixels.
+    Mat S8;
+    cv::compare(Rcur, static_cast<double>(kRescueResThresh), S8, cv::CMP_GT);
+    cv::morphologyEx(S8, S8, cv::MORPH_OPEN, Mat::ones(3, 3, CV_8U));
+
+    const int suspect = cv::countNonZero(S8);
+    if (suspect < T * T / 2) return;                                   // nothing to do
+    if (suspect > kRescueMaxSuspect * static_cast<float>(qw) * qh) return;   // cut / flash
+
+    Mat S01, S01f;
+    cv::threshold(S8, S01, 0, 1, cv::THRESH_BINARY);
+    S01.convertTo(S01f, CV_32F);
+
+    // Tiles that are mostly unexplained, strongest first.
+    Mat sumS, sumR;
+    cv::integral(S01, sumS, CV_32S);
+    cv::integral(Rcur, sumR, CV_64F);
+
+    std::vector<RescueTile> tiles;
+    for (int y = 0; y + T <= qh; y += kRescueTileStep) {
+        for (int x = 0; x + T <= qw; x += kRescueTileStep) {
+            const int cnt = sumS.at<int>(y + T, x + T) - sumS.at<int>(y, x + T)
+                          - sumS.at<int>(y + T, x)     + sumS.at<int>(y, x);
+            if (cnt < kRescueTileMinFrac * T * T) continue;
+            const double rs = sumR.at<double>(y + T, x + T) - sumR.at<double>(y, x + T)
+                            - sumR.at<double>(y + T, x)     + sumR.at<double>(y, x);
+            const double area = static_cast<double>(T) * T;
+            tiles.push_back({x, y, static_cast<float>((cnt / area) * (rs / area))});
+        }
+    }
+    if (tiles.empty()) return;
+    std::sort(tiles.begin(), tiles.end(),
+              [](const RescueTile& a, const RescueTile& b) { return a.energy > b.energy; });
+    if (static_cast<int>(tiles.size()) > kRescueMaxTiles) tiles.resize(kRescueMaxTiles);
+
+    // Find where each tile went (in parallel).
+    const int rq = std::max(4, cvRound(kRescueRangeFrac * std::max(qw, qh)));
+    const double maxMse = static_cast<double>(kRescueMaxRms) * kRescueMaxRms;
+    std::vector<RescueMatch> matches(tiles.size());
+
+    cv::parallel_for_(cv::Range(0, static_cast<int>(tiles.size())), [&](const cv::Range& rg) {
+        for (int i = rg.start; i < rg.end; ++i) {
+            const RescueTile& t = tiles[i];
+            const cv::Rect tr(t.x, t.y, T, T);
+            const Mat tmpl = Cq(tr);
+            const Mat m8 = S8(tr);
+            const Mat mf = S01f(tr);
+
+            const double cnt = cv::sum(mf)[0];
+            if (cnt < 1.0) continue;
+
+            cv::Scalar mean, sd;
+            cv::meanStdDev(tmpl, mean, sd, m8);
+            if (sd[0] < kRescueMinStd) continue;              // too flat to match
+
+            const int x0 = std::max(t.x - rq, 0);
+            const int y0 = std::max(t.y - rq, 0);
+            const int x1 = std::min(t.x + T + rq, qw);
+            const int y1 = std::min(t.y + T + rq, qh);
+            const Mat win = Nq(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+
+            Mat res;
+            cv::matchTemplate(win, tmpl, res, cv::TM_SQDIFF, mf);
+            double mn = 0.0;
+            cv::Point loc;
+            cv::minMaxLoc(res, &mn, nullptr, &loc, nullptr);
+            const double mse = mn / cnt;
+            if (!(mse <= maxMse)) continue;                   // also catches NaN
+
+            // Sub-pixel position from a parabola through the minimum.
+            auto parab = [](float a, float b, float c) {
+                const float d = a - 2.0f * b + c;
+                return std::fabs(d) < 1e-9f ? 0.0f : std::clamp(0.5f * (a - c) / d, -0.5f, 0.5f);
+            };
+            float dx = 0.0f, dy = 0.0f;
+            if (loc.x > 0 && loc.x < res.cols - 1)
+                dx = parab(res.at<float>(loc.y, loc.x - 1), res.at<float>(loc.y, loc.x),
+                           res.at<float>(loc.y, loc.x + 1));
+            if (loc.y > 0 && loc.y < res.rows - 1)
+                dy = parab(res.at<float>(loc.y - 1, loc.x), res.at<float>(loc.y, loc.x),
+                           res.at<float>(loc.y + 1, loc.x));
+
+            const float vx = static_cast<float>(x0 + loc.x - t.x) + dx;
+            const float vy = static_cast<float>(y0 + loc.y - t.y) + dy;
+
+            // Not interesting if the current flow already says the same.
+            const cv::Scalar cur = cv::mean(Ffq(tr), m8);
+            if (std::fabs(vx - static_cast<float>(cur[0])) < 1.5f &&
+                std::fabs(vy - static_cast<float>(cur[1])) < 1.5f) continue;
+
+            // The tile must also be found in prev at the opposite offset.
+            const int pxi = cvRound(t.x - vx);
+            const int pyi = cvRound(t.y - vy);
+            if (pxi >= 0 && pyi >= 0 && pxi + T <= qw && pyi + T <= qh) {
+                Mat d;
+                cv::subtract(Pq(cv::Rect(pxi, pyi, T, T)), tmpl, d);
+                cv::multiply(d, d, d);
+                if (cv::mean(d, m8)[0] > 2.0 * maxMse) continue;
+            }
+
+            RescueMatch& out = matches[i];
+            out.ok = true;
+            out.vx = vx;
+            out.vy = vy;
+            out.mse = static_cast<float>(mse);
+        }
+    });
+
+    // Merge tiles that found the same motion, best matches first.
+    std::vector<int> order;
+    for (int i = 0; i < static_cast<int>(matches.size()); ++i)
+        if (matches[i].ok) order.push_back(i);
+    if (order.empty()) return;
+    std::sort(order.begin(), order.end(),
+              [&](int a, int b) { return matches[a].mse < matches[b].mse; });
+
+    std::vector<RescueCand> cands;
+    for (int i : order) {
+        const RescueMatch& mt = matches[i];
+        const cv::Point pos(tiles[i].x, tiles[i].y);
+        int hit = -1;
+        for (size_t c = 0; c < cands.size(); ++c) {
+            if (std::fabs(cands[c].vx - mt.vx) <= 1.5f && std::fabs(cands[c].vy - mt.vy) <= 1.5f) {
+                hit = static_cast<int>(c);
+                break;
+            }
+        }
+        if (hit >= 0) {
+            cands[hit].tiles.push_back(pos);
+        } else if (static_cast<int>(cands.size()) < kRescueMaxCands) {
+            RescueCand c;
+            c.vx = mt.vx;
+            c.vy = mt.vy;
+            c.tiles.push_back(pos);
+            cands.push_back(c);
+        }
+    }
+
+    // Decide per pixel. A candidate is only tried near the tiles that found it,
+    // otherwise it would win by chance on unrelated texture.
+    Mat best = Rlab.clone();
+    Mat lab(qh, qw, CV_16S, cv::Scalar(-1));
+    const float accept = kRescueResThresh * kRescueLabAbs;
+
+    for (size_t k = 0; k < cands.size(); ++k) {
+        const RescueCand& c = cands[k];
+
+        int bx0 = qw, by0 = qh, bx1 = 0, by1 = 0;
+        for (const cv::Point& p : c.tiles) {
+            bx0 = std::min(bx0, p.x);      by0 = std::min(by0, p.y);
+            bx1 = std::max(bx1, p.x + T);  by1 = std::max(by1, p.y + T);
+        }
+        bx0 = std::max(bx0 - T, 0);   by0 = std::max(by0 - T, 0);
+        bx1 = std::min(bx1 + T, qw);  by1 = std::min(by1 + T, qh);
+        const cv::Rect roi(bx0, by0, bx1 - bx0, by1 - by0);
+
+        Mat sup = Mat::zeros(roi.size(), CV_8U);
+        for (const cv::Point& p : c.tiles) {
+            const int a0 = std::max(p.x - bx0 - 1, 0);
+            const int b0 = std::max(p.y - by0 - 1, 0);
+            const int a1 = std::min(p.x - bx0 + T + 1, roi.width);
+            const int b1 = std::min(p.y - by0 + T + 1, roi.height);
+            if (a1 > a0 && b1 > b0) sup(cv::Rect(a0, b0, a1 - a0, b1 - b0)).setTo(1);
+        }
+        cv::dilate(sup, sup, Mat::ones(3, 3, CV_8U));
+
+        Mat mxN, myN, mxP, myP;
+        cv::add(gx(roi), cv::Scalar(c.vx),  mxN);
+        cv::add(gy(roi), cv::Scalar(c.vy),  myN);
+        cv::add(gx(roi), cv::Scalar(-c.vx), mxP);
+        cv::add(gy(roi), cv::Scalar(-c.vy), myP);
+
+        Mat wn, wp, dn, dp, En, Ep;
+        cv::remap(Nq, wn, mxN, myN, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        cv::remap(Pq, wp, mxP, myP, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        cv::absdiff(Cq(roi), wn, dn);
+        cv::absdiff(Cq(roi), wp, dp);
+        cv::boxFilter(dn, En, -1, cv::Size(3, 3));
+        cv::boxFilter(dp, Ep, -1, cv::Size(3, 3));
+
+        for (int y = 0; y < roi.height; ++y) {
+            const uchar* sRow = sup.ptr<uchar>(y);
+            const float* enRow = En.ptr<float>(y);
+            const float* epRow = Ep.ptr<float>(y);
+            const int ry = by0 + y;
+            for (int x = 0; x < roi.width; ++x) {
+                if (!sRow[x]) continue;
+                const int rx = bx0 + x;
+                const float rl = Rlab.at<float>(ry, rx);
+                if (!(rl > kRescueResThresh)) continue;       // current flow is fine here
+
+                const float nx = rx + c.vx, ny = ry + c.vy;   // where it lands in next
+                const float px = rx - c.vx, py = ry - c.vy;   // where it came from in prev
+                const bool inN = nx >= 0.0f && ny >= 0.0f && nx <= qw - 1 && ny <= qh - 1;
+                const bool inP = px >= 0.0f && py >= 0.0f && px <= qw - 1 && py <= qh - 1;
+
+                float e;
+                if (inN && inP) e = std::max(enRow[x], epRow[x]);
+                else if (inN)   e = enRow[x];
+                else if (inP)   e = epRow[x];
+                else            continue;
+
+                float& b = best.at<float>(ry, rx);
+                if (e < kRescueLabGain * b && e < accept) {
+                    b = e;
+                    lab.at<short>(ry, rx) = static_cast<short>(k);
+                }
+            }
+        }
+    }
+
+    // Write the winners back at full resolution.
+    Mat labF;
+    cv::resize(lab, labF, cv::Size(W, H), 0, 0, cv::INTER_NEAREST);
+
+    cv::parallel_for_(cv::Range(0, H), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const short* l = labF.ptr<short>(y);
+            cv::Vec2f* f = fwd.ptr<cv::Vec2f>(y);
+            cv::Vec2f* b = back.ptr<cv::Vec2f>(y);
+            uchar* fv = fwdValid.ptr<uchar>(y);
+            uchar* bv = backValid.ptr<uchar>(y);
+            for (int x = 0; x < W; ++x) {
+                if (l[x] < 0) continue;
+                const RescueCand& c = cands[l[x]];
+                f[x] = cv::Vec2f(c.vx * sx, c.vy * sy);
+                b[x] = cv::Vec2f(-c.vx * sx, -c.vy * sy);
+                fv[x] = 255;
+                bv[x] = 255;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // JNI
 // ---------------------------------------------------------------------------
 
@@ -671,6 +1021,12 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         if (kUseGlobalFallback) {
             if (gFwd.ok)  fillRejectedWithGlobal(gFwd,  fwdOk,  fwdValid);
             if (gBack.ok) fillRejectedWithGlobal(gBack, backOk, backValid);
+        }
+
+        // 4) Objects DIS could not follow at all (it reports background motion
+        //    for them, which the checks above cannot tell is wrong).
+        if (kUseRescue) {
+            rescueFastMotion(prevGray, currGray, nextGray, fwdOk, fwdValid, backOk, backValid);
         }
 
         Mat fwdSmoothed, backSmoothed;
