@@ -22,6 +22,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
@@ -55,6 +56,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sensitivityLabel: TextView
     private lateinit var samplesSlider: Slider
     private lateinit var samplesLabel: TextView
+    private lateinit var overlaySwitch: SwitchCompat
+    private lateinit var fineSwitch: SwitchCompat
     private lateinit var selectButton: MaterialButton
     private lateinit var exportButton: MaterialButton
     private lateinit var progress: LinearProgressIndicator
@@ -194,6 +197,34 @@ class MainActivity : AppCompatActivity() {
         content.addView(samplesLabel, labelParams(top = 4.dp()))
         content.addView(samplesSlider, sliderParams())
 
+        // Options (toggles with a short explanation under each)
+        overlaySwitch = SwitchCompat(this).apply {
+            text = "Overlay tracking"
+            setTextColor(onSurface)
+            isChecked = VideoBlurProcessor.overlayTracking
+        }
+        val overlayHint = TextView(this).apply {
+            text = "Keeps blurring moving things around and behind static banners, text and " +
+                "translucent GUI. Opaque overlays stay sharp; translucent ones get partial blur."
+            setTextColor(onSurfaceVariant)
+            textSize = 12f
+        }
+        fineSwitch = SwitchCompat(this).apply {
+            text = "Fine detail"
+            setTextColor(onSurface)
+            isChecked = VideoBlurProcessor.fineDetail
+        }
+        val fineHint = TextView(this).apply {
+            text = "Blurs small, fast, low-contrast detail such as asphalt, grass or gravel " +
+                "(for example in racing footage). Slower preview and export."
+            setTextColor(onSurfaceVariant)
+            textSize = 12f
+        }
+        content.addView(overlaySwitch, labelParams(top = 16.dp()))
+        content.addView(overlayHint, labelParams(top = 2.dp()))
+        content.addView(fineSwitch, labelParams(top = 12.dp()))
+        content.addView(fineHint, labelParams(top = 2.dp()))
+
         // Buttons
         selectButton = MaterialButton(this).apply {
             text = "Select Video"
@@ -258,6 +289,14 @@ class MainActivity : AppCompatActivity() {
         blurSlider.addOnChangeListener(paramListener)
         sensitivitySlider.addOnChangeListener(paramListener)
         samplesSlider.addOnChangeListener(paramListener)
+        overlaySwitch.setOnCheckedChangeListener { _, checked ->
+            VideoBlurProcessor.overlayTracking = checked
+            schedulePreview(immediate = true)
+        }
+        fineSwitch.setOnCheckedChangeListener { _, checked ->
+            VideoBlurProcessor.fineDetail = checked
+            schedulePreview(immediate = true)
+        }
     }
 
     private fun label(color: Int) = TextView(this).apply { setTextColor(color) }
@@ -289,6 +328,8 @@ class MainActivity : AppCompatActivity() {
         blurSlider.isEnabled = !exporting
         sensitivitySlider.isEnabled = !exporting
         samplesSlider.isEnabled = !exporting
+        overlaySwitch.isEnabled = !exporting
+        fineSwitch.isEnabled = !exporting
         selectButton.isEnabled = !exporting
         exportButton.isEnabled = enabled
     }
@@ -350,6 +391,8 @@ class MainActivity : AppCompatActivity() {
         val blur = blurSlider.value
         val sensitivity = sensitivitySlider.value
         val samples = samplesSlider.value.roundToInt()
+        VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
+        VideoBlurProcessor.fineDetail = fineSwitch.isChecked
 
         previewJob?.cancel()
         previewJob = lifecycleScope.launch {
@@ -389,6 +432,8 @@ class MainActivity : AppCompatActivity() {
         val blur = blurSlider.value
         val sensitivity = sensitivitySlider.value
         val samples = samplesSlider.value.roundToInt()
+        VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
+        VideoBlurProcessor.fineDetail = fineSwitch.isChecked
 
         previewJob?.cancel()
         exporting = true

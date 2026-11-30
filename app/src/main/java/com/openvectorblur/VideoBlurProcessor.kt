@@ -86,6 +86,12 @@ object VideoBlurProcessor {
     @Volatile private var engineReady = false
     private val previewMutex = Mutex()
 
+    /** Track motion behind static overlays (banners, text, translucent GUI); opaque overlays stay sharp. */
+    @Volatile var overlayTracking = true
+
+    /** Finer, slower optical flow for small fast detail (asphalt, grass, gravel). */
+    @Volatile var fineDetail = true
+
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
             synchronized(this) {
@@ -97,6 +103,8 @@ object VideoBlurProcessor {
                 }
             }
         }
+        NativeFlow.configure(overlayTracking, fineDetail)
+        log.d("Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail")
     }
 
     /**
