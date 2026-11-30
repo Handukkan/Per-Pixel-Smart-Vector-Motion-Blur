@@ -16,6 +16,11 @@ uniform int uSamples;
 // If forward-only and backward-only smears go the SAME way, flip this.
 const float BACK_SIGN = 1.0;
 
+// How strictly a tap must move like the center pixel to contribute.
+// 1.0 = lenient (old behaviour). Higher values keep static objects and
+// differently-moving neighbours from bleeding into fast pixels.
+const float SPEED_SELECTIVITY = 2.5;
+
 // Unfiltered vector fetch: LINEAR filtering would blend foreground and
 // background vectors at edges and invent in-between motions.
 vec4 fetchVec(vec2 uv, vec2 flowSize) {
@@ -73,7 +78,7 @@ void main() {
             vec2 sPx = fetchVec(uvF, flowSize).rg * flowScale;
             // Speed similarity, normalized by the center speed so it behaves
             // the same for a 2px move and a 60px move.
-            float w = exp(-abs(length(sPx) - centerSpeedF) / (centerSpeedF + 1.0));
+            float w = exp(-SPEED_SELECTIVITY * abs(length(sPx) - centerSpeedF) / (centerSpeedF + 1.0));
             accum += texture(uCurrentFrame, uvF) * w;
             totalWeight += w;
         }
@@ -82,7 +87,7 @@ void main() {
         vec2 uvB = vUv + BACK_SIGN * vBack * t;
         if (uvB.x >= 0.0 && uvB.x <= 1.0 && uvB.y >= 0.0 && uvB.y <= 1.0) {
             vec2 sPx = fetchVec(uvB, flowSize).ba * flowScale;
-            float w = exp(-abs(length(sPx) - centerSpeedB) / (centerSpeedB + 1.0));
+            float w = exp(-SPEED_SELECTIVITY * abs(length(sPx) - centerSpeedB) / (centerSpeedB + 1.0));
             accum += texture(uCurrentFrame, uvB) * w;
             totalWeight += w;
         }
