@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace = "com.hikkiv.openvectorblur"
-    compileSdk = 37
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.hikkiv.openvectorblur"
         minSdk = 26
-        targetSdk = 37
+        targetSdk = 34
         versionCode = 2
         versionName = "1.2"
 
