@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenVectorBlur – per-pixel vector motion blur for Android</title>
+<meta name="description" content="Open-source RSMB-style per-pixel vector motion blur for Android, using OpenCV optical flow and OpenGL ES 3.2. Runs entirely on your phone.">
+<meta name="theme-color" content="#15131f">
+<meta property="og:title" content="OpenVectorBlur">
+<meta property="og:description" content="Add realistic motion blur to videos you already shot. On-device, open source.">
+<link rel="icon" href="logo/logo%20(1).svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#15131f; --panel:#1d1a2b; --line:rgba(236,233,245,.13);
+  --text:#ece9f5; --muted:#9d98b5; --accent:#8fcdf0;
+  --font:"Schibsted Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  color-scheme:dark;
+}
+*{box-sizing:border-box;margin:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font:400 1.0625rem/1.65 var(--font);overflow-x:hidden}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+.wrap{width:min(1040px,100% - 2.5rem);margin-inline:auto}
+
+nav{display:flex;align-items:center;justify-content:space-between;padding:1.25rem 0}
+.brand{display:flex;align-items:center;gap:.65rem;text-decoration:none;font-weight:700}
+.brand img{width:30px;height:30px}
+nav ul{display:flex;gap:1.5rem;list-style:none;padding:0}
+nav ul a{text-decoration:none;color:var(--muted)}
+nav ul a:hover{color:var(--text)}
+
+.hero{display:grid;grid-template-columns:1.2fr .8fr;gap:clamp(2rem,6vw,5rem);align-items:center;padding:clamp(2rem,6vw,4.5rem) 0 clamp(3rem,7vw,5.5rem)}
+h1{font:800 clamp(2.6rem,7vw,5.2rem)/1 var(--font);letter-spacing:-.035em;display:inline-block;filter:url(#hblur);padding-right:.1em}
+.lede{max-width:32rem;margin-top:1.4rem;font-size:1.25rem;color:#d6d2e6}
+.cta{display:flex;flex-wrap:wrap;gap:.8rem;margin-top:2rem;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:.65rem;padding:.95rem 1.5rem;border-radius:999px;text-decoration:none;font-weight:700;border:1.5px solid var(--line);transition:transform .15s,border-color .15s}
+.btn:hover{transform:translateY(-2px);border-color:var(--muted)}
+.btn.main{background:linear-gradient(135deg,#8fcdf0,#bde6fb);color:#15131f;border-color:transparent;font-size:1.08rem;box-shadow:0 6px 22px -10px rgba(143,205,240,.5)}
+.btn svg{width:1.2em;height:1.2em;flex:none}
+.meta{margin-top:.9rem;color:var(--muted);font-size:.95rem}
+.dial{margin-top:2.4rem;max-width:24rem}
+.dial label{display:flex;justify-content:space-between;font-weight:500;color:var(--muted);font-size:.95rem}
+.dial output{font-variant-numeric:tabular-nums;color:var(--text)}
+input[type=range]{width:100%;margin-top:.5rem;accent-color:var(--accent)}
+
+.phone{justify-self:center;width:min(100%,17rem);border:1px solid var(--line);border-radius:26px;padding:7px;background:var(--panel)}
+.phone img{display:block;width:100%;height:auto;aspect-ratio:9/16;object-fit:cover;border-radius:20px;background:#0f0d18}
+
+section{padding:clamp(3rem,6vw,4.5rem) 0;border-top:1px solid var(--line)}
+h2{font:700 clamp(1.5rem,3.4vw,2.1rem)/1.15 var(--font);letter-spacing:-.02em;max-width:26ch}
+.sub{color:var(--muted);max-width:38rem;margin-top:.8rem}
+code{font:500 .88em var(--mono);color:var(--accent)}
+
+.shots{display:grid;grid-template-columns:repeat(3,1fr);gap:clamp(1rem,3vw,2rem);margin-top:2.2rem}
+.shots .phone{width:100%}
+figcaption{margin-top:.8rem;font-weight:500}
+figcaption span{display:block;color:var(--muted);font-weight:400;font-size:.95rem}
+
+.pipe{list-style:none;padding:0;margin-top:2rem;display:grid;grid-template-columns:repeat(5,1fr);gap:1.5rem;counter-reset:s}
+.pipe li{counter-increment:s;border-top:2px solid var(--muted);padding-top:.8rem}
+.pipe li::before{content:counter(s) ".";color:var(--muted);font-size:.9rem}
+.pipe b{display:block}
+.pipe span{display:block;color:var(--muted);font-size:.95rem;margin-top:.2rem}
+
+.feat{display:grid;grid-template-columns:1fr 1fr;gap:0 clamp(2rem,6vw,4.5rem);margin-top:2rem}
+.feat div{padding:1.1rem 0;border-top:1px solid var(--line)}
+.feat h3{font:700 1rem var(--font)}
+.feat p{color:var(--muted);margin-top:.2rem;font-size:1rem}
+
+.two{display:grid;grid-template-columns:1.4fr 1fr;gap:clamp(2rem,6vw,4.5rem);margin-top:2rem}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:27rem}
+th,td{text-align:left;padding:.75rem .9rem .75rem 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;font-size:.9rem}
+td:first-child{font-weight:700;white-space:nowrap}
+.spec{list-style:none;padding:0}
+.spec li{padding:.7rem 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:1rem}
+.spec li span:first-child{color:var(--muted)}
+
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:1.1rem 1.2rem;overflow-x:auto;margin-top:1.4rem;font:400 .92rem/1.7 var(--mono)}
+pre i{color:var(--muted);font-style:normal}
+footer{border-top:1px solid var(--line);padding:1.8rem 0 3rem;color:var(--muted);font-size:.95rem}
+footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.8rem}
+footer a{color:var(--text)}
+
+@media (max-width:860px){
+  .hero{grid-template-columns:1fr}
+  .phone{justify-self:start}
+  .shots{grid-template-columns:1fr;max-width:17rem}
+  .pipe{grid-template-columns:1fr;gap:1rem}
+  .feat,.two{grid-template-columns:1fr}
+  nav ul{display:none}
+}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}.btn{transition:none}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="hblur" x="-20%" y="-10%" width="140%" height="120%" color-interpolation-filters="sRGB">
+    <feGaussianBlur id="blurNode" stdDeviation="0 0"/>
+  </filter>
+</svg>
+
+<header>
+  <nav class="wrap" aria-label="Main">
+    <a class="brand" href="#top"><img src="logo/logo%20(1).svg" alt="" width="30" height="30">OpenVectorBlur</a>
+    <ul>
+      <li><a href="#preview">Preview</a></li>
+      <li><a href="#how">How it works</a></li>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#build">Build</a></li>
+      <li><a href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur">GitHub</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <div>
+      <h1 aria-label="OpenVectorBlur">OpenVector<wbr>Blur</h1>
+      <p class="lede">Realistic, RSMB-style motion blur for videos you already shot. Each pixel is blurred along its own motion path, and it all runs on your Android phone.</p>
+      <div class="cta">
+        <a class="btn main" href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur/releases/latest">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg>
+          Download APK
+        </a>
+        <a class="btn" href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur">Source on GitHub</a>
+      </div>
+      <p class="meta">Android 8.0+ · arm64-v8a · OpenGL ES 3.2 · Free, MIT license</p>
+      <div class="dial">
+        <label for="amt">Blur Amount (try it on the title) <output id="amtOut">0.50</output></label>
+        <input id="amt" type="range" min="0" max="1.5" step="0.01" value="0.5">
+      </div>
+    </div>
+    <div class="phone"><img src="gif/preview2.gif" alt="Phone home screen scrolling with motion blur applied" width="360" height="640"></div>
+  </div>
+
+  <section id="preview">
+    <div class="wrap">
+      <h2>What it looks like</h2>
+      <p class="sub">Screen recordings of a phone home screen, run through the app. Both moving objects and camera movement are handled.</p>
+      <div class="shots">
+        <figure><div class="phone"><img src="gif/preview1.gif" alt="Home screen scrolling down with motion blur" loading="lazy" width="360" height="640"></div><figcaption>Scroll down<span>Vertical motion over a grid of icons</span></figcaption></figure>
+        <figure><div class="phone"><img src="gif/preview2.gif" alt="Home screen scrolling up with motion blur" loading="lazy" width="360" height="640"></div><figcaption>Scroll up<span>The blur follows the direction change</span></figcaption></figure>
+        <figure><div class="phone"><img src="gif/preview3.gif" alt="Home screen swiping left and right with motion blur" loading="lazy" width="360" height="640"></div><figcaption>Left and right swipe<span>Horizontal motion between pages</span></figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>How each frame is processed</h2>
+      <p class="sub">There is no frame interpolation. Frame count, timestamps, resolution and rotation stay the same, and the original audio is copied over.</p>
+      <ol class="pipe">
+        <li><b>Decode</b><span>MediaCodec to SurfaceTexture to an RGBA frame.</span></li>
+        <li><b>Grayscale</b><span>Frames N-1, N and N+1 are prepared for flow.</span></li>
+        <li><b>Flow</b><span>C++ and OpenCV DIS produce forward and backward vectors.</span></li>
+        <li><b>Blur</b><span><code>rsmb_vector_blur.frag</code> blurs frame N along those vectors.</span></li>
+        <li><b>Encode</b><span>MediaCodec (AVC) and MediaMuxer write an H.264 MP4.</span></li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>Features</h2>
+      <div class="feat">
+        <div><h3>Per-pixel vector blur</h3><p>Every pixel blurs along its own forward and backward motion vector.</p></div>
+        <div><h3>Bidirectional optical flow</h3><p>OpenCV DIS flow in both directions across the previous, current and next frames.</p></div>
+        <div><h3>Reliability filtering</h3><p>A forward-backward check rejects bad vectors, and a cross-fill borrows the opposite direction when only one passes.</p></div>
+        <div><h3>Camera-motion fallback</h3><p>Where flow is rejected, a RANSAC affine model fills in the camera's movement.</p></div>
+        <div><h3>Speed-adaptive smoothing</h3><p>Slow pixels get a small window, fast pixels a larger one, and near-static pixels are skipped.</p></div>
+        <div><h3>Edge-aware sampling</h3><p>Unfiltered vectors and speed-similarity weights keep moving edges from bleeding into the background.</p></div>
+        <div><h3>Jittered sampling, soft fade</h3><p>Noise turns ghost copies into fine grain, and there is no visible line between blurred and unblurred areas.</p></div>
+        <div><h3>Fast iteration</h3><p>Flow runs at half resolution and is cached, so moving a slider doesn't recompute it.</p></div>
+        <div><h3>Live preview</h3><p>Scrub the timeline and check the blur on any frame before exporting.</p></div>
+        <div><h3>Built-in diagnostics</h3><p>An on-screen log names the exact pipeline step that failed.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="controls">
+    <div class="wrap">
+      <h2>Controls and requirements</h2>
+      <div class="two">
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Control</th><th>Range</th><th>Default</th><th>What it does</th></tr></thead>
+            <tbody>
+              <tr><td>Blur Amount</td><td>0 – 1.5</td><td>0.5</td><td>Scales blur length, like shutter angle</td></tr>
+              <tr><td>Sensitivity</td><td>0 – 1</td><td>0.75</td><td>How strictly motion vectors are accepted</td></tr>
+              <tr><td>Samples</td><td>8 – 32</td><td>16</td><td>Samples per vector: smoother but slower</td></tr>
+              <tr><td>Timeline</td><td>Video length</td><td>0</td><td>Picks the frame shown in the preview</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <ul class="spec">
+          <li><span>Android</span><span>8.0 (API 26) or newer</span></li>
+          <li><span>GPU</span><span>OpenGL ES 3.2</span></li>
+          <li><span>Architecture</span><span>arm64-v8a</span></li>
+          <li><span>Flow engine</span><span>OpenCV 4.10 (DIS)</span></li>
+          <li><span>License</span><span>MIT</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="build">
+    <div class="wrap">
+      <h2>Get it running</h2>
+      <p class="sub">Install the APK, select a video, scrub the timeline and adjust the sliders, then tap Export. The result is saved to your Gallery. To build it yourself:</p>
+      <pre><i># needs JDK 17, Android SDK 34, NDK 26.3.11579264, CMake 3.22.1</i>
+git clone https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur.git
+cd Per-Pixel-Smart-Vector-Motion-Blur
+gradle assembleDebug
+<i># APK: app/build/outputs/apk/debug/app-debug.apk</i></pre>
+      <p class="sub">No toolchain? Run the <strong>Build OpenVectorBlur APK</strong> workflow from the Actions tab and download the <code>OpenVectorBlur-APK</code> artifact.</p>
+      <div class="cta">
+        <a class="btn main" href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur/releases/latest">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg>
+          Download APK
+        </a>
+        <a class="btn" href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur/actions/workflows/build-apk.yml">Build with GitHub Actions</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Created by <a href="https://github.com/Handukkan">Handukkan</a>, with help from Gemini and Claude. MIT License.</span>
+    <span>Built with OpenCV, MediaCodec and OpenGL ES 3.2</span>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var node=document.getElementById('blurNode'),
+      amt=document.getElementById('amt'),
+      out=document.getElementById('amtOut'),
+      still=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var amount=.5, vel=0, shown=0, lastX=null, lastT=0, raf=0;
+  function frame(){
+    vel*=.9;
+    var target=still?0:(amount*8)+Math.min(vel*amount*1.4,40);
+    shown+=(target-shown)*.25;
+    node.setAttribute('stdDeviation',shown.toFixed(2)+' 0');
+    raf=(Math.abs(target-shown)>.05||vel>.2)?requestAnimationFrame(frame):0;
+  }
+  function kick(){if(!raf)raf=requestAnimationFrame(frame)}
+  amt.addEventListener('input',function(){
+    amount=parseFloat(amt.value);
+    out.textContent=amount.toFixed(2);
+    kick();
+  });
+  addEventListener('pointermove',function(e){
+    var t=e.timeStamp;
+    if(lastX!==null&&t>lastT){vel=Math.max(vel,Math.abs(e.clientX-lastX)/(t-lastT)*8)}
+    lastX=e.clientX;lastT=t;kick();
+  },{passive:true});
+  shown=still?0:50;kick();
+})();
+</script>
+</body>
+</html>
