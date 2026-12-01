@@ -23,6 +23,14 @@ Stand as **Open-Source Vector Motion Blur**. OpenVectorBlur adds realistic motio
 - **Full video export:** decodes with MediaCodec, renders with GLES 3.2, and re-encodes to H.264 MP4. Frame count, timestamps, resolution and rotation are preserved (no frame interpolation), and the original audio is copied over.
 - **Built-in diagnostics:** an on-screen log shows the exact pipeline step on failure, and resources are released cleanly.
 
+## Preview Looks
+
+Test in My Home Screen:
+
+![Preview1](gif/preview1.gif)
+![Preview2](gif/preview2.gif)
+![Preview3](gif/preview3.gif)
+
 ## How It Works
 
 For each frame N, the export pipeline runs:
