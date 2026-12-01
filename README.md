@@ -27,9 +27,15 @@ Stand as **Open-Source Vector Motion Blur**. OpenVectorBlur adds realistic motio
 
 Test in My Home Screen:
 
+- Scroll Down Preview:
 ![Preview1](gif/preview1.gif)
+
+- Scroll Up Preview:
 ![Preview2](gif/preview2.gif)
+
+- Left/Right Swipe:
 ![Preview3](gif/preview3.gif)
+
 
 ## How It Works
 
