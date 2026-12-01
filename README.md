@@ -121,3 +121,4 @@ Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
 ## Author
 
 Created by [Handukkan](https://github.com/Handukkan).
+with the Help of Gemini and Claude (Most of them actually XD)
