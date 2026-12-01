@@ -93,13 +93,21 @@ static inline float relTolNow()    { return gFine ? 0.03f : kRelTol; }
 static inline float texThreshNow() { return gFine ? 8.0f  : kTextureThresh; }
 
 // Overlay detection.
-// Per pixel "static score" from the temporal difference of the three frames:
-// below kStaticDiffLo gray levels = fully static (opaque overlay), above
-// kStaticDiffHi = clearly changing (nothing covers it), in between = translucent.
-static constexpr float kStaticDiffLo      = 2.0f;
-static constexpr float kStaticDiffHi      = 8.0f;
-// A pixel with a valid flow longer than this is real motion, never an overlay.
-static constexpr float kOverlayMovingPx   = 1.5f;
+// Every pixel is tested against two hypotheses using the three frames:
+//   Z = "this pixel stayed put":      max(|curr - prev|, |curr - next|)
+//   M = "this pixel followed the scene flow": the same, but prev / next are
+//       first warped onto curr with the (raw DIS) flow at that pixel.
+// A pixel that belongs to a static overlay has Z << M. Moving scene has M << Z.
+// Flat areas (M ~ Z ~ 0) give no evidence either way and are never flagged.
+// The decision uses the RATIO z = Z / (Z + M), not absolute gray levels, so a
+// translucent logo (moving background shows through, Z is far from 0) is still
+// found. Raise kOvRatioLo/Hi to catch fainter logos (more false positives),
+// lower them to be stricter.
+static constexpr float kOvRatioLo   = 0.35f;   // ratio <= Lo : certainly static
+static constexpr float kOvRatioHi   = 0.70f;   // ratio >= Hi : certainly moving
+static constexpr float kOvGate      = 12.0f;   // Z + M must exceed this (gray levels) to count
+// Detected regions smaller than this (full-res px, after closing) are noise and ignored.
+static constexpr int   kOverlayMinAreaPx = 16;
 // Pixels with an overlay score above this have their flow thrown away and re-
 // built from the surroundings.
 static constexpr float kOverlayInvalidAlpha = 0.5f;
@@ -666,43 +674,101 @@ static void fillRejectedWithPlane(const PlaneMotion& pm, Mat& flow, Mat& valid) 
 // Static overlays (banners, text, translucent GUI)
 // ---------------------------------------------------------------------------
 
-// alpha (CV_32F, 0..1): how much a pixel is covered by something that does not
-// move. 1 = opaque static content, 0 = nothing static on top, in between =
-// translucent. Based on the temporal difference of the three frames, but a pixel
-// that has a valid, clearly non-zero flow is real motion and gets 0.
-static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
-                              const Mat& fwd, const Mat& fwdValid,
-                              const Mat& back, const Mat& backValid, Mat& alpha) {
-    Mat d1, d2, dMax, dF, dSm;
-    cv::absdiff(curr, prev, d1);
-    cv::absdiff(next, curr, d2);
-    cv::max(d1, d2, dMax);
-    dMax.convertTo(dF, CV_32F);
-    cv::boxFilter(dF, dSm, -1, cv::Size(5, 5));
+static inline float smooth01(float x, float lo, float hi) {
+    const float t = std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
 
-    Mat raw(dSm.size(), CV_32F);
-    const float m2 = kOverlayMovingPx * kOverlayMovingPx;
-    for (int y = 0; y < raw.rows; ++y) {
-        const float* d = dSm.ptr<float>(y);
-        float* a = raw.ptr<float>(y);
-        const cv::Vec2f* f = fwd.ptr<cv::Vec2f>(y);
-        const cv::Vec2f* b = back.ptr<cv::Vec2f>(y);
-        const uchar* fv = fwdValid.ptr<uchar>(y);
-        const uchar* bv = backValid.ptr<uchar>(y);
-        for (int x = 0; x < raw.cols; ++x) {
-            const float t = std::clamp((d[x] - kStaticDiffLo) / (kStaticDiffHi - kStaticDiffLo),
-                                       0.0f, 1.0f);
-            float av = 1.0f - t * t * (3.0f - 2.0f * t);
-            if (av > 0.0f) {
-                const bool movF = fv[x] && (f[x][0] * f[x][0] + f[x][1] * f[x][1] > m2);
-                const bool movB = bv[x] && (b[x][0] * b[x][0] + b[x][1] * b[x][1] > m2);
-                if (movF || movB) av = 0.0f;
-            }
-            a[x] = av;
+// Builds absolute sampling coordinates (x + fx, y + fy) for cv::remap.
+static Mat flowToMap(const Mat& flow) {
+    Mat map(flow.size(), CV_32FC2);
+    for (int y = 0; y < flow.rows; ++y) {
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        cv::Vec2f* m = map.ptr<cv::Vec2f>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            const bool ok = std::isfinite(f[x][0]) && std::isfinite(f[x][1]);
+            m[x] = cv::Vec2f(static_cast<float>(x) + (ok ? f[x][0] : 0.0f),
+                             static_cast<float>(y) + (ok ? f[x][1] : 0.0f));
         }
     }
-    // Soften: removes single-pixel speckles of "moving" inside an overlay.
-    cv::boxFilter(raw, alpha, -1, cv::Size(5, 5));
+    return map;
+}
+
+// alpha (CV_32F, 0..1): how much a pixel is covered by something that does not
+// move. 1 = opaque static content, 0 = nothing static on top, in between =
+// translucent.
+//
+// fwd / back are the RAW full-resolution DIS flows (curr->next, curr->prev),
+// not the consistency-filtered ones. A small logo is swallowed by the
+// background motion, so its flow is "valid" and large: using flow to veto the
+// overlay (the old behaviour) hid exactly the overlays that matter. Instead the
+// flow is used as the *scene motion hypothesis*, and a pixel is an overlay when
+// "stayed put" explains the three frames clearly better than "moved with the
+// scene" (see the constants above).
+static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
+                              const Mat& fwd, const Mat& back, Mat& alpha) {
+    CV_Assert(prev.type() == CV_8UC1 && curr.type() == CV_8UC1 && next.type() == CV_8UC1);
+    CV_Assert(fwd.type() == CV_32FC2 && back.type() == CV_32FC2);
+
+    // prev / next warped onto curr by the scene flow.
+    Mat warpPrev, warpNext;
+    cv::remap(prev, warpPrev, flowToMap(back), cv::noArray(),
+              cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::remap(next, warpNext, flowToMap(fwd), cv::noArray(),
+              cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+
+    Mat raw(curr.size(), CV_32F);
+    cv::parallel_for_(cv::Range(0, curr.rows), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const uchar* c  = curr.ptr<uchar>(y);
+            const uchar* p  = prev.ptr<uchar>(y);
+            const uchar* n  = next.ptr<uchar>(y);
+            const uchar* wp = warpPrev.ptr<uchar>(y);
+            const uchar* wn = warpNext.ptr<uchar>(y);
+            float* a = raw.ptr<float>(y);
+            for (int x = 0; x < curr.cols; ++x) {
+                const int cc = c[x];
+                const float z = static_cast<float>(std::max(std::abs(cc - p[x]),  std::abs(cc - n[x])));
+                const float m = static_cast<float>(std::max(std::abs(cc - wp[x]), std::abs(cc - wn[x])));
+                const float sum = z + m;
+                const float evidence = smooth01(sum, 0.5f * kOvGate, kOvGate);
+                const float ratio = z / (sum + 1e-3f);
+                a[x] = (1.0f - smooth01(ratio, kOvRatioLo, kOvRatioHi)) * evidence;
+            }
+        }
+    });
+
+    // Light cleanup. Deliberately NOT a big box filter: logos are thin, and a
+    // 5x5 average with the moving background around them wipes them out.
+    //   3x3 smooth -> grayscale close (joins glyph strokes) -> 3x3 smooth
+    const Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+    Mat tmp;
+    cv::boxFilter(raw, tmp, -1, cv::Size(3, 3));
+    cv::morphologyEx(tmp, tmp, cv::MORPH_CLOSE, k5);
+    cv::boxFilter(tmp, alpha, -1, cv::Size(3, 3));
+
+    // Drop specks: connected regions (alpha > 0.5) smaller than kOverlayMinAreaPx.
+    Mat bin, labels, stats, centroids;
+    cv::compare(alpha, 0.5, bin, cv::CMP_GT);
+    const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids, 8, CV_32S);
+    if (n <= 1) {
+        alpha.setTo(0.0f);
+        return;
+    }
+    std::vector<uchar> keep(static_cast<size_t>(n), 0);
+    for (int i = 1; i < n; ++i) {
+        if (stats.at<int>(i, cv::CC_STAT_AREA) >= kOverlayMinAreaPx) keep[i] = 255;
+    }
+    Mat keepMask(alpha.size(), CV_8UC1);
+    for (int y = 0; y < keepMask.rows; ++y) {
+        const int* l = labels.ptr<int>(y);
+        uchar* k = keepMask.ptr<uchar>(y);
+        for (int x = 0; x < keepMask.cols; ++x) k[x] = keep[static_cast<size_t>(l[x])];
+    }
+    cv::dilate(keepMask, keepMask, k5);   // keep the soft edge of the surviving regions
+    Mat dropMask;
+    cv::compare(keepMask, 0, dropMask, cv::CMP_EQ);
+    alpha.setTo(0.0f, dropMask);
 }
 
 // Throws away the flow wherever alpha > thr.
@@ -1118,8 +1184,8 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         //    fit and be mistaken for "the scene does not move".
         Mat alphaEff;
         if (gOverlay) {
-            buildOverlayAlpha(prevGray, currGray, nextGray,
-                              fwdOk, fwdValid, backOk, backValid, alphaEff);
+            // Uses the RAW flows (flowFwd / flowBack): see buildOverlayAlpha.
+            buildOverlayAlpha(prevGray, currGray, nextGray, flowFwd, flowBack, alphaEff);
             invalidateWhere(alphaEff, kOverlayInvalidAlpha, fwdOk,  fwdValid);
             invalidateWhere(alphaEff, kOverlayInvalidAlpha, backOk, backValid);
         }
