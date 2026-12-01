@@ -1,0 +1,7 @@
+theme: jekyll-theme-slate
+title: OpenVectorBlur
+description: Open-source RSMB-style per-pixel vector motion blur app for Android using OpenCV optical flow & OpenGL ES 3.2.
+show_downloads: true
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
