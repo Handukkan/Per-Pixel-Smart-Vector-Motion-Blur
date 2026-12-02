@@ -103,8 +103,24 @@ static inline float texThreshNow() { return gFine ? 8.0f  : kTextureThresh; }
 // translucent logo (moving background shows through, Z is far from 0) is still
 // found. Raise kOvRatioLo/Hi to catch fainter logos (more false positives),
 // lower them to be stricter.
-static constexpr float kOvRatioLo   = 0.35f;   // ratio <= Lo : certainly static
-static constexpr float kOvRatioHi   = 0.70f;   // ratio >= Hi : certainly moving
+//
+// TIGHT MASK: the ambiguous band (ratio ~0.5) used to give a PARTIAL overlay score.
+// That band is exactly what a halo of bad flow around a GUI edge, or a fast object
+// whose flow failed, produces, so it blurred away real motion. The band is now
+// narrower and sits lower, so only clear "stayed put" evidence counts.
+static constexpr float kOvRatioLo   = 0.20f;   // ratio <= Lo : certainly static
+static constexpr float kOvRatioHi   = 0.48f;   // ratio >= Hi : certainly moving
+// Where BOTH flow directions failed the consistency check, the "moved with the
+// scene" hypothesis M cannot be trusted (halo at GUI edges, fast objects). A pixel
+// there only counts as overlay if it is almost perfectly static (Z <= this).
+static constexpr float kOvUnreliableMaxZ = 6.0f;
+// Hysteresis: a region is only kept if it contains at least one pixel this sure.
+static constexpr float kOvSeedAlpha = 0.80f;
+static constexpr float kOvGrowAlpha = 0.40f;
+// Edge ramp used when the overlay score scales the blur vector (sharper = the
+// un-blurred area hugs the GUI instead of fading out over several pixels).
+static constexpr float kOvEdgeLo = 0.30f;
+static constexpr float kOvEdgeHi = 0.70f;
 static constexpr float kOvGate      = 12.0f;   // Z + M must exceed this (gray levels) to count
 // Detected regions smaller than this (full-res px, after closing) are noise and ignored.
 static constexpr int   kOverlayMinAreaPx = 16;
@@ -706,8 +722,10 @@ static Mat flowToMap(const Mat& flow) {
 // "stayed put" explains the three frames clearly better than "moved with the
 // scene" (see the constants above).
 static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
-                              const Mat& fwd, const Mat& back, Mat& alpha) {
+                              const Mat& fwd, const Mat& back,
+                              const Mat& fwdValid, const Mat& backValid, Mat& alpha) {
     CV_Assert(prev.type() == CV_8UC1 && curr.type() == CV_8UC1 && next.type() == CV_8UC1);
+    CV_Assert(fwdValid.type() == CV_8UC1 && backValid.type() == CV_8UC1);
     CV_Assert(fwd.type() == CV_32FC2 && back.type() == CV_32FC2);
 
     // prev / next warped onto curr by the scene flow.
@@ -725,6 +743,8 @@ static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
             const uchar* n  = next.ptr<uchar>(y);
             const uchar* wp = warpPrev.ptr<uchar>(y);
             const uchar* wn = warpNext.ptr<uchar>(y);
+            const uchar* fv = fwdValid.ptr<uchar>(y);
+            const uchar* bv = backValid.ptr<uchar>(y);
             float* a = raw.ptr<float>(y);
             for (int x = 0; x < curr.cols; ++x) {
                 const int cc = c[x];
@@ -733,31 +753,43 @@ static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
                 const float sum = z + m;
                 const float evidence = smooth01(sum, 0.5f * kOvGate, kOvGate);
                 const float ratio = z / (sum + 1e-3f);
-                a[x] = (1.0f - smooth01(ratio, kOvRatioLo, kOvRatioHi)) * evidence;
+                float score = (1.0f - smooth01(ratio, kOvRatioLo, kOvRatioHi)) * evidence;
+                // Flow unreliable in both directions -> M is meaningless here.
+                if (!fv[x] && !bv[x] && z > kOvUnreliableMaxZ) score = 0.0f;
+                a[x] = score;
             }
         }
     });
 
-    // Light cleanup. Deliberately NOT a big box filter: logos are thin, and a
-    // 5x5 average with the moving background around them wipes them out.
-    //   3x3 smooth -> grayscale close (joins glyph strokes) -> 3x3 smooth
-    const Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+    // Light cleanup. Kept small on purpose: every box / close / dilate step grows
+    // the mask past the real GUI edge, and that growth is un-blurred scene.
+    //   3x3 close (joins glyph strokes) -> single 3x3 smooth
+    const Mat k3 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
     Mat tmp;
-    cv::boxFilter(raw, tmp, -1, cv::Size(3, 3));
-    cv::morphologyEx(tmp, tmp, cv::MORPH_CLOSE, k5);
+    cv::morphologyEx(raw, tmp, cv::MORPH_CLOSE, k3);
     cv::boxFilter(tmp, alpha, -1, cv::Size(3, 3));
 
-    // Drop specks: connected regions (alpha > 0.5) smaller than kOverlayMinAreaPx.
+    // Hysteresis + speck removal: keep a connected region (alpha > kOvGrowAlpha)
+    // only if it is big enough AND contains a pixel with alpha > kOvSeedAlpha.
+    // Weak, seedless blobs (halos, failed flow on fast objects) are dropped.
     Mat bin, labels, stats, centroids;
-    cv::compare(alpha, 0.5, bin, cv::CMP_GT);
+    cv::compare(alpha, static_cast<double>(kOvGrowAlpha), bin, cv::CMP_GT);
     const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids, 8, CV_32S);
     if (n <= 1) {
         alpha.setTo(0.0f);
         return;
     }
+    std::vector<float> peak(static_cast<size_t>(n), 0.0f);
+    for (int y = 0; y < labels.rows; ++y) {
+        const int* l = labels.ptr<int>(y);
+        const float* a = alpha.ptr<float>(y);
+        for (int x = 0; x < labels.cols; ++x)
+            if (l[x] > 0 && a[x] > peak[static_cast<size_t>(l[x])]) peak[static_cast<size_t>(l[x])] = a[x];
+    }
     std::vector<uchar> keep(static_cast<size_t>(n), 0);
     for (int i = 1; i < n; ++i) {
-        if (stats.at<int>(i, cv::CC_STAT_AREA) >= kOverlayMinAreaPx) keep[i] = 255;
+        if (stats.at<int>(i, cv::CC_STAT_AREA) >= kOverlayMinAreaPx &&
+            peak[static_cast<size_t>(i)] >= kOvSeedAlpha) keep[i] = 255;
     }
     Mat keepMask(alpha.size(), CV_8UC1);
     for (int y = 0; y < keepMask.rows; ++y) {
@@ -765,7 +797,7 @@ static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
         uchar* k = keepMask.ptr<uchar>(y);
         for (int x = 0; x < keepMask.cols; ++x) k[x] = keep[static_cast<size_t>(l[x])];
     }
-    cv::dilate(keepMask, keepMask, k5);   // keep the soft edge of the surviving regions
+    cv::dilate(keepMask, keepMask, k3);   // keep only a 1px soft edge of surviving regions
     Mat dropMask;
     cv::compare(keepMask, 0, dropMask, cv::CMP_EQ);
     alpha.setTo(0.0f, dropMask);
@@ -793,7 +825,8 @@ static void scaleByOpacity(const Mat& alpha, Mat& flow) {
         const float* a = alpha.ptr<float>(y);
         cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
         for (int x = 0; x < flow.cols; ++x) {
-            f[x] *= (1.0f - std::clamp(a[x], 0.0f, 1.0f));
+            // Sharpened ramp: a faint 0.3 score no longer eats 30% of the blur.
+            f[x] *= (1.0f - smooth01(a[x], kOvEdgeLo, kOvEdgeHi));
         }
     }
 }
@@ -1185,7 +1218,8 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         Mat alphaEff;
         if (gOverlay) {
             // Uses the RAW flows (flowFwd / flowBack): see buildOverlayAlpha.
-            buildOverlayAlpha(prevGray, currGray, nextGray, flowFwd, flowBack, alphaEff);
+            buildOverlayAlpha(prevGray, currGray, nextGray, flowFwd, flowBack,
+                              fwdValid, backValid, alphaEff);
             invalidateWhere(alphaEff, kOverlayInvalidAlpha, fwdOk,  fwdValid);
             invalidateWhere(alphaEff, kOverlayInvalidAlpha, backOk, backValid);
         }
