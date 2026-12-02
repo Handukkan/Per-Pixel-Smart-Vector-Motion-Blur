@@ -1,6 +1,7 @@
-# INTERIM workflow (stage 2): compiles the optical-flow core and runs its self-test
-# on a Windows runner. It is replaced by .github/workflows/windows.yml in stage 6.
-name: Windows flow-engine test (interim)
+# INTERIM workflow (stages 2-3): compiles the optical-flow core and the GPU renderer, runs the
+# flow self-test on a Windows runner, and publishes the test programs as an artifact so they can
+# be run on a PC with a real GPU. It is replaced by .github/workflows/windows.yml in stage 6.
+name: Windows core tests (interim)
 
 on:
   workflow_dispatch:
@@ -10,7 +11,7 @@ on:
       - '.github/workflows/windows-flow-test.yml'
 
 jobs:
-  flow-test:
+  core-tests:
     runs-on: windows-latest
     env:
       TRIPLET: x64-windows-static-release
@@ -30,7 +31,7 @@ jobs:
           restore-keys: |
             vcpkg-${{ runner.os }}-${{ env.TRIPLET }}-
 
-      - name: Configure (vcpkg installs OpenCV on the first run - this is the slow step)
+      - name: Configure (vcpkg installs the libraries on the first run - this is the slow step)
         shell: pwsh
         run: |
           cmake -S windows -B build -A x64 `
@@ -42,6 +43,24 @@ jobs:
         shell: pwsh
         run: cmake --build build --config Release --parallel
 
-      - name: Run self-test
+      - name: Run flow-engine self-test
         shell: pwsh
         run: ./build/Release/flow_test.exe
+
+      - name: Run renderer checks (auto-skipped on GitHub runners, which have no GPU)
+        shell: pwsh
+        run: |
+          ./build/Release/renderer_test.exe
+          if ($LASTEXITCODE -eq 3) {
+            Write-Host "No OpenGL 3.3 context on this runner - GPU checks skipped (expected). Run renderer_test.exe from the artifact on a PC with a GPU."
+            exit 0
+          }
+          exit $LASTEXITCODE
+
+      - name: Upload test programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenVectorBlur-test-tools
+          path: |
+            build/Release/flow_test.exe
+            build/Release/renderer_test.exe
