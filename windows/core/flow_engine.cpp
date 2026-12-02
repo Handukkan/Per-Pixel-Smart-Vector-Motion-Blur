@@ -1,0 +1,1296 @@
+// OpenVectorBlur - optical flow engine, Windows port.
+// Ported from app/src/main/cpp/optical_flow_engine.cpp (Android). The JNI bridge was replaced
+// by the plain C++ API in flow_engine.h; the algorithm, constants and caching are unchanged.
+
+#include "flow_engine.h"
+
+#include <algorithm>   // std::clamp (requires C++17), std::min, std::max
+#include <cmath>       // std::isfinite, std::sqrt, std::exp, std::fabs
+#include <cstdint>
+#include <cstdlib>     // std::abs(int)
+#include <cstring>     // std::memcmp
+#include <exception>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <opencv2/core.hpp>
+#include <opencv2/core/utility.hpp>   // cv::parallel_for_
+#include <opencv2/imgproc.hpp>        // resize, Sobel, boxFilter
+#include <opencv2/video.hpp>          // cv::DISOpticalFlow
+
+using cv::Mat;
+
+static std::mutex flowMutex;
+static cv::Ptr<cv::DISOpticalFlow> disFlow;   // guarded by flowMutex
+
+// ---------------------------------------------------------------------------
+// Tunables
+// ---------------------------------------------------------------------------
+
+// SPEED -----------------------------------------------------------------------
+
+// DIS runs on frames scaled by this factor, and the flow is upscaled again
+// (vectors multiplied accordingly), so everything after that is unchanged.
+// 0.5 is roughly 4x less work for DIS. Large motions also become smaller in
+// pixels, which DIS handles better. Set to 1.0 for full-resolution flow.
+static constexpr float kFlowScale = 0.5f;
+
+// DIS quality knobs. 0 = keep the PRESET_MEDIUM value (fastest).
+// Raising them helps fast motion but slows the flow step a lot.
+// With kFlowScale = 0.5 you can afford e.g. 24 / 8.
+static constexpr int kDisGradientIters    = 0;
+static constexpr int kDisVariationalIters = 0;
+
+// Vectors shorter than this are left as they are by the smoothing step
+// (they would come out ~unchanged anyway, and most of a static background
+// falls under it, so this skips most of the work).
+static constexpr float kSkipSmoothPx = 0.5f;
+
+// QUALITY ---------------------------------------------------------------------
+
+// Forward-backward check: allowed squared error = thresh^2 + kRelTol * (|f|^2 + |r|^2).
+static constexpr float kRelTol = 0.01f;
+
+// Vectors longer than this fraction of the larger frame side are treated as broken.
+static constexpr float kMaxMagFrac = 0.25f;
+
+// Smoothing: slow pixels use a small window, fast pixels a larger one.
+static constexpr int   kRadius      = 2;
+static constexpr int   kRadiusFast  = 4;
+static constexpr float kFastSpeedPx = 16.0f;
+
+// If only one direction passed the consistency check, borrow the negated
+// vector of the other one.
+static constexpr bool kUseCrossFill = true;
+
+// Rejected pixels first copy the NEAREST valid vector if one is within this
+// distance (full-res px). This keeps the inside of fast, flat-coloured objects
+// moving with the object instead of snapping to the camera's motion (which for a
+// static camera is ~0 and shows up as "jelly" / torn blur). 0 disables.
+static constexpr float kFillMaxDistPx = 48.0f;
+
+// Edge-aware smoothing also looks at the image itself: neighbours whose gray
+// value differs from the centre by much more than this are barely used, so the
+// vector field follows the real object edges (important for hard pixel-art edges).
+static constexpr float kGuideSigma = 24.0f;
+
+// Global-motion (camera) fallback for pixels that are still rejected after the
+// nearest-vector fill (i.e. far from any valid vector).
+static constexpr bool  kUseGlobalFallback = true;
+static constexpr int   kRansacIters       = 96;
+static constexpr int   kMinSamples        = 100;
+static constexpr float kMinInlierFrac     = 0.30f;
+static constexpr float kInlierTolPx       = 1.5f;
+static constexpr float kInlierTolRel      = 0.05f;
+static constexpr float kTextureThresh     = 16.0f;
+
+// RUNTIME OPTIONS (set via ovb::flowConfigure) ---------------------
+
+// Overlay tracking: banners / text / translucent GUI that stay put while the
+// scene moves behind them.
+static bool gOverlay = false;   // guarded by flowMutex
+// Fine detail: small, fast, low-contrast texture (asphalt, grass, gravel).
+static bool gFine = false;      // guarded by flowMutex
+
+static inline float flowScaleNow() { return gFine ? 0.75f : kFlowScale; }
+static inline float relTolNow()    { return gFine ? 0.03f : kRelTol; }
+static inline float texThreshNow() { return gFine ? 8.0f  : kTextureThresh; }
+
+// Overlay detection.
+// Every pixel is tested against two hypotheses using the three frames:
+//   Z = "this pixel stayed put":      max(|curr - prev|, |curr - next|)
+//   M = "this pixel followed the scene flow": the same, but prev / next are
+//       first warped onto curr with the (raw DIS) flow at that pixel.
+// A pixel that belongs to a static overlay has Z << M. Moving scene has M << Z.
+// Flat areas (M ~ Z ~ 0) give no evidence either way and are never flagged.
+// The decision uses the RATIO z = Z / (Z + M), not absolute gray levels, so a
+// translucent logo (moving background shows through, Z is far from 0) is still
+// found. Raise kOvRatioLo/Hi to catch fainter logos (more false positives),
+// lower them to be stricter.
+static constexpr float kOvRatioLo   = 0.35f;   // ratio <= Lo : certainly static
+static constexpr float kOvRatioHi   = 0.70f;   // ratio >= Hi : certainly moving
+static constexpr float kOvGate      = 12.0f;   // Z + M must exceed this (gray levels) to count
+// Detected regions smaller than this (full-res px, after closing) are noise and ignored.
+static constexpr int   kOverlayMinAreaPx = 16;
+// Pixels with an overlay score above this have their flow thrown away and re-
+// built from the surroundings.
+static constexpr float kOverlayInvalidAlpha = 0.5f;
+// Re-built (interpolated) region = overlay pixels grown by this many px, so the
+// contaminated halo around the overlay is covered as well.
+static constexpr int   kOverlayMargin     = 19;
+
+static void applyDisSettings() {
+    disFlow = cv::DISOpticalFlow::create(cv::DISOpticalFlow::PRESET_MEDIUM);
+    if (kDisGradientIters > 0)
+        disFlow->setGradientDescentIterations(kDisGradientIters);
+    if (kDisVariationalIters > 0)
+        disFlow->setVariationalRefinementIterations(kDisVariationalIters);
+    // Fine detail: let DIS work at the finest pyramid level it is given
+    // (MEDIUM stops one level above it, which erases small texture).
+    if (gFine)
+        disFlow->setFinestScale(0);
+}
+
+// ---------------------------------------------------------------------------
+// Flow cache
+// ---------------------------------------------------------------------------
+//
+// The raw DIS flows do not depend on sensitivity / blur / samples, only on the
+// three frames. Two cases are reused:
+//   1) Same three frames as the last call (a slider moved): all 4 flows reused.
+//   2) The window slid forward by one frame (export, playback): 2 of the 4
+//      flows were already computed by the previous call and are reused.
+// Everything is stored at the (small) flow resolution to keep memory low.
+struct FlowCache {
+    bool valid = false;
+    Mat prev, curr, next;                    // small gray frames of the last call
+    Mat fwd, back, fwdCheck, backCheck;      // raw small flows of the last call
+};
+static FlowCache cache;   // guarded by flowMutex
+
+static bool sameBytes(const Mat& a, const Mat& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a.size() != b.size() || a.type() != b.type()) return false;
+    if (!a.isContinuous() || !b.isContinuous()) return false;
+    return std::memcmp(a.data, b.data, a.total() * a.elemSize()) == 0;
+}
+
+// Upscales a CV_32FC2 flow to w x h and scales the vectors to match.
+static Mat upscaleFlow(const Mat& small, int w, int h) {
+    if (small.cols == w && small.rows == h) return small;
+    Mat full;
+    cv::resize(small, full, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
+    cv::multiply(full,
+                 cv::Scalar(static_cast<double>(w) / small.cols,
+                            static_cast<double>(h) / small.rows),
+                 full);
+    return full;
+}
+
+// ---------------------------------------------------------------------------
+// Forward-backward consistency
+// ---------------------------------------------------------------------------
+
+// Bilinear lookup of a CV_32FC2 field. Returns false if (x, y) is outside it.
+static inline bool sampleFlowBilinear(const Mat& m, float x, float y, float& rx, float& ry) {
+    if (!(x >= 0.0f && y >= 0.0f &&
+          x <= static_cast<float>(m.cols - 1) &&
+          y <= static_cast<float>(m.rows - 1))) {
+        return false;   // also catches NaN
+    }
+
+    const int x0 = static_cast<int>(x);
+    const int y0 = static_cast<int>(y);
+    const int x1 = std::min(x0 + 1, m.cols - 1);
+    const int y1 = std::min(y0 + 1, m.rows - 1);
+    const float ax = x - static_cast<float>(x0);
+    const float ay = y - static_cast<float>(y0);
+
+    const cv::Vec2f& a = m.at<cv::Vec2f>(y0, x0);
+    const cv::Vec2f& b = m.at<cv::Vec2f>(y0, x1);
+    const cv::Vec2f& c = m.at<cv::Vec2f>(y1, x0);
+    const cv::Vec2f& d = m.at<cv::Vec2f>(y1, x1);
+
+    const float w00 = (1.0f - ax) * (1.0f - ay);
+    const float w10 = ax * (1.0f - ay);
+    const float w01 = (1.0f - ax) * ay;
+    const float w11 = ax * ay;
+
+    rx = a[0] * w00 + b[0] * w10 + c[0] * w01 + d[0] * w11;
+    ry = a[1] * w00 + b[1] * w10 + c[1] * w01 + d[1] * w11;
+    return true;
+}
+
+// For each pixel p with flow f(p), look up the reverse flow r at p + f(p).
+// If |f(p) + r| is too large the vector is unreliable.
+//   out   : the flow, with unreliable vectors zeroed
+//   valid : 255 where the vector passed, 0 where it was rejected
+// Rows are processed in parallel.
+static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
+                              float maxMag2, Mat& out, Mat& valid) {
+    CV_Assert(flow.type() == CV_32FC2 && check.type() == CV_32FC2);
+    CV_Assert(flow.size() == check.size());
+
+    out = Mat::zeros(flow.size(), CV_32FC2);
+    valid = Mat::zeros(flow.size(), CV_8UC1);
+
+    const int w = flow.cols;
+    const int h = flow.rows;
+    const float thresh2 = thresh * thresh;
+    const float relTol = relTolNow();
+
+    cv::parallel_for_(cv::Range(0, h), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+            cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
+            uchar* v = valid.ptr<uchar>(y);
+
+            for (int x = 0; x < w; ++x) {
+                const float fx = f[x][0];
+                const float fy = f[x][1];
+
+                if (!std::isfinite(fx) || !std::isfinite(fy)) continue;
+
+                const float f2 = fx * fx + fy * fy;
+                if (f2 > maxMag2) continue;
+
+                float rx, ry;
+                if (!sampleFlowBilinear(check, static_cast<float>(x) + fx,
+                                               static_cast<float>(y) + fy, rx, ry)) {
+                    continue;   // points outside the frame
+                }
+
+                const float ex = fx + rx;
+                const float ey = fy + ry;
+                const float e2 = ex * ex + ey * ey;
+                const float r2 = rx * rx + ry * ry;
+
+                if (e2 <= thresh2 + relTol * (f2 + r2)) {
+                    o[x] = cv::Vec2f(fx, fy);
+                    v[x] = 255;
+                }
+            }
+        }
+    });
+}
+
+// Cross-fill between the two directions: under roughly linear motion the
+// backward vector is the negative of the forward one. When one direction fails
+// (e.g. a disoccluded pixel) and the other is fine, the good one is mirrored.
+static void crossFill(Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid) {
+    CV_Assert(fwd.size() == back.size());
+
+    for (int y = 0; y < fwd.rows; ++y) {
+        cv::Vec2f* f = fwd.ptr<cv::Vec2f>(y);
+        cv::Vec2f* b = back.ptr<cv::Vec2f>(y);
+        uchar* fv = fwdValid.ptr<uchar>(y);
+        uchar* bv = backValid.ptr<uchar>(y);
+
+        for (int x = 0; x < fwd.cols; ++x) {
+            const bool fOk = fv[x] != 0;
+            const bool bOk = bv[x] != 0;
+            if (fOk == bOk) continue;
+
+            if (!fOk) {
+                f[x] = cv::Vec2f(-b[x][0], -b[x][1]);
+                fv[x] = 255;
+            } else {
+                b[x] = cv::Vec2f(-f[x][0], -f[x][1]);
+                bv[x] = 255;
+            }
+        }
+    }
+}
+
+// Gives every rejected pixel within maxDist of a valid one that valid pixel's
+// vector (nearest neighbour, via a distance transform with labels) and marks it
+// valid. Pixels farther away are left rejected for the global fallback.
+static void fillRejectedNearest(Mat& flow, Mat& valid, float maxDist) {
+    if (maxDist <= 0.0f) return;
+
+    const int nValid = cv::countNonZero(valid);
+    if (nValid == 0 || nValid == static_cast<int>(valid.total())) return;
+
+    // distanceTransform measures distance to the nearest ZERO pixel,
+    // so zero = valid, 255 = rejected.
+    Mat rejected;
+    cv::compare(valid, 0, rejected, cv::CMP_EQ);
+
+    Mat dist, labels;
+    cv::distanceTransform(rejected, dist, labels, cv::DIST_L2, cv::DIST_MASK_5,
+                          cv::DIST_LABEL_PIXEL);
+
+    double maxLabelD = 0.0;
+    cv::minMaxLoc(labels, nullptr, &maxLabelD);
+    const int maxLabel = static_cast<int>(maxLabelD);
+
+    // label -> the vector of that valid pixel
+    std::vector<cv::Vec2f> table(static_cast<size_t>(maxLabel) + 1, cv::Vec2f(0.0f, 0.0f));
+    for (int y = 0; y < flow.rows; ++y) {
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        const uchar* v = valid.ptr<uchar>(y);
+        const int* l = labels.ptr<int>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            if (v[x] && l[x] >= 0 && l[x] <= maxLabel) table[l[x]] = f[x];
+        }
+    }
+
+    for (int y = 0; y < flow.rows; ++y) {
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        uchar* v = valid.ptr<uchar>(y);
+        const int* l = labels.ptr<int>(y);
+        const float* d = dist.ptr<float>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            if (v[x] || d[x] > maxDist) continue;
+            if (l[x] < 1 || l[x] > maxLabel) continue;
+            f[x] = table[l[x]];
+            v[x] = 255;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global (camera) motion fallback
+// ---------------------------------------------------------------------------
+
+// Affine motion model in normalised coordinates:
+//   fx = a0*u + a1*v + a2
+//   fy = b0*u + b1*v + b2
+// where u = (x - cx) / s, v = (y - cy) / s, s = max(w, h) / 2.
+struct GlobalMotion {
+    bool ok = false;
+    float inlierFrac = 0.0f;
+    double a[3] = {0.0, 0.0, 0.0};
+    double b[3] = {0.0, 0.0, 0.0};
+};
+
+struct Sample { float u, v, fx, fy; };
+
+static inline double det3(const double A[3][3]) {
+    return A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+           A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+           A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+}
+
+// Solves A x = r with Cramer's rule. Returns false if A is (near) singular.
+static bool solve3(const double A[3][3], const double r[3], double x[3]) {
+    const double det = det3(A);
+    if (!(std::fabs(det) > 1e-9)) return false;
+
+    for (int c = 0; c < 3; ++c) {
+        double M[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                M[i][j] = (j == c) ? r[i] : A[i][j];
+        x[c] = det3(M) / det;
+    }
+    return true;
+}
+
+static inline bool isInlier(const double a[3], const double b[3], const Sample& s) {
+    const double px = a[0] * s.u + a[1] * s.v + a[2];
+    const double py = b[0] * s.u + b[1] * s.v + b[2];
+    const double ex = static_cast<double>(s.fx) - px;
+    const double ey = static_cast<double>(s.fy) - py;
+    const double tol = kInlierTolPx + kInlierTolRel * std::sqrt(px * px + py * py);
+    return ex * ex + ey * ey <= tol * tol;
+}
+
+// Mask of pixels with enough local texture for optical flow to be reliable.
+static void buildTextureMask(const Mat& gray, Mat& mask) {
+    Mat f32, gx, gy, mag, smooth;
+    gray.convertTo(f32, CV_32F);
+    cv::Sobel(f32, gx, CV_32F, 1, 0, 3);
+    cv::Sobel(f32, gy, CV_32F, 0, 1, 3);
+    cv::magnitude(gx, gy, mag);
+    cv::boxFilter(mag, smooth, -1, cv::Size(9, 9));
+    cv::compare(smooth, static_cast<double>(texThreshNow()), mask, cv::CMP_GE);   // CV_8U, 255 = textured
+}
+
+// Fits the dominant (camera) motion from reliable, textured vectors using RANSAC.
+static GlobalMotion estimateGlobalMotion(const Mat& flow, const Mat& valid, const Mat& texOk) {
+    GlobalMotion g;
+
+    const int w = flow.cols;
+    const int h = flow.rows;
+    const float cx = 0.5f * static_cast<float>(w - 1);
+    const float cy = 0.5f * static_cast<float>(h - 1);
+    const float inv = 1.0f / (0.5f * static_cast<float>(std::max(w, h)));
+
+    // Subsample to roughly 12k candidate points.
+    const int stride = std::max(1, static_cast<int>(
+        std::sqrt(static_cast<double>(w) * static_cast<double>(h) / 12000.0)));
+
+    std::vector<Sample> pts;
+    pts.reserve(16384);
+    for (int y = stride / 2; y < h; y += stride) {
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        const uchar* vRow = valid.ptr<uchar>(y);
+        const uchar* tRow = texOk.ptr<uchar>(y);
+        for (int x = stride / 2; x < w; x += stride) {
+            if (!vRow[x] || !tRow[x]) continue;
+            Sample s;
+            s.u  = (static_cast<float>(x) - cx) * inv;
+            s.v  = (static_cast<float>(y) - cy) * inv;
+            s.fx = f[x][0];
+            s.fy = f[x][1];
+            pts.push_back(s);
+        }
+    }
+
+    const int n = static_cast<int>(pts.size());
+    if (n < kMinSamples) return g;
+
+    // Small deterministic xorshift RNG (same result every run).
+    uint32_t rng = 0x9E3779B9u;
+    auto next = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    double bestA[3] = {0.0, 0.0, 0.0};
+    double bestB[3] = {0.0, 0.0, 0.0};
+    int bestCount = 0;
+
+    for (int it = 0; it < kRansacIters; ++it) {
+        const int i0 = static_cast<int>(next() % static_cast<uint32_t>(n));
+        const int i1 = static_cast<int>(next() % static_cast<uint32_t>(n));
+        const int i2 = static_cast<int>(next() % static_cast<uint32_t>(n));
+        if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+
+        const Sample& p0 = pts[i0];
+        const Sample& p1 = pts[i1];
+        const Sample& p2 = pts[i2];
+
+        const double A[3][3] = {
+            { p0.u, p0.v, 1.0 },
+            { p1.u, p1.v, 1.0 },
+            { p2.u, p2.v, 1.0 },
+        };
+        // Skip nearly collinear / tiny triangles: they give wild models.
+        if (std::fabs(det3(A)) < 0.02) continue;
+
+        const double rx[3] = { p0.fx, p1.fx, p2.fx };
+        const double ry[3] = { p0.fy, p1.fy, p2.fy };
+
+        double a[3], b[3];
+        if (!solve3(A, rx, a) || !solve3(A, ry, b)) continue;
+
+        int count = 0;
+        for (const Sample& s : pts) {
+            if (isInlier(a, b, s)) ++count;
+        }
+
+        if (count > bestCount) {
+            bestCount = count;
+            for (int k = 0; k < 3; ++k) { bestA[k] = a[k]; bestB[k] = b[k]; }
+        }
+    }
+
+    if (static_cast<float>(bestCount) < kMinInlierFrac * static_cast<float>(n)) return g;
+
+    // Least-squares refit on the inliers (two passes).
+    double a[3] = { bestA[0], bestA[1], bestA[2] };
+    double b[3] = { bestB[0], bestB[1], bestB[2] };
+
+    for (int pass = 0; pass < 2; ++pass) {
+        double ATA[3][3] = {};
+        double ATx[3] = {};
+        double ATy[3] = {};
+        int count = 0;
+
+        for (const Sample& s : pts) {
+            if (!isInlier(a, b, s)) continue;
+            const double row[3] = { s.u, s.v, 1.0 };
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) ATA[i][j] += row[i] * row[j];
+                ATx[i] += row[i] * s.fx;
+                ATy[i] += row[i] * s.fy;
+            }
+            ++count;
+        }
+        if (count < 3) break;
+
+        double na[3], nb[3];
+        if (!solve3(ATA, ATx, na) || !solve3(ATA, ATy, nb)) break;
+        for (int k = 0; k < 3; ++k) { a[k] = na[k]; b[k] = nb[k]; }
+    }
+
+    g.ok = true;
+    g.inlierFrac = static_cast<float>(bestCount) / static_cast<float>(n);
+    for (int k = 0; k < 3; ++k) { g.a[k] = a[k]; g.b[k] = b[k]; }
+    return g;
+}
+
+// Gives every rejected pixel the camera's motion at that position and marks
+// it valid, so the smoothing step treats it like any other vector.
+static void fillRejectedWithGlobal(const GlobalMotion& g, Mat& flow, Mat& valid) {
+    const int w = flow.cols;
+    const int h = flow.rows;
+    const float cx = 0.5f * static_cast<float>(w - 1);
+    const float cy = 0.5f * static_cast<float>(h - 1);
+    const float inv = 1.0f / (0.5f * static_cast<float>(std::max(w, h)));
+
+    for (int y = 0; y < h; ++y) {
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        uchar* vRow = valid.ptr<uchar>(y);
+        const double vv = static_cast<double>((static_cast<float>(y) - cy) * inv);
+
+        for (int x = 0; x < w; ++x) {
+            if (vRow[x]) continue;
+            const double u = static_cast<double>((static_cast<float>(x) - cx) * inv);
+            f[x] = cv::Vec2f(static_cast<float>(g.a[0] * u + g.a[1] * vv + g.a[2]),
+                             static_cast<float>(g.b[0] * u + g.b[1] * vv + g.b[2]));
+            vRow[x] = 255;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plane (perspective) motion model: roads, floors, walls
+// ---------------------------------------------------------------------------
+//
+// A road seen from a driver's camera does not move like an affine field: far
+// rows move slowly, near rows fast. A homography models that, so fast, low-
+// contrast asphalt that optical flow cannot track can still get the right vector.
+
+struct PlaneMotion {
+    bool ok = false;
+    float inlierFrac = 0.0f;
+    double H[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+};
+
+struct PSample { float x, y, fx, fy; };
+
+// Flow (px) that the homography predicts at (x, y).
+static inline bool planePredict(const double H[9], float x, float y, double& px, double& py) {
+    const double w = H[6] * x + H[7] * y + H[8];
+    if (!(std::fabs(w) > 1e-9)) return false;
+    px = (H[0] * x + H[1] * y + H[2]) / w - x;
+    py = (H[3] * x + H[4] * y + H[5]) / w - y;
+    return std::isfinite(px) && std::isfinite(py);
+}
+
+static inline bool planeInlier(const double H[9], const PSample& s) {
+    double px, py;
+    if (!planePredict(H, s.x, s.y, px, py)) return false;
+    const double ex = static_cast<double>(s.fx) - px;
+    const double ey = static_cast<double>(s.fy) - py;
+    const double tol = kInlierTolPx + kInlierTolRel * std::sqrt(px * px + py * py);
+    return ex * ex + ey * ey <= tol * tol;
+}
+
+static PlaneMotion estimatePlaneMotion(const Mat& flow, const Mat& valid, const Mat& texOk) {
+    PlaneMotion pm;
+
+    const int w = flow.cols;
+    const int h = flow.rows;
+    const int stride = std::max(1, static_cast<int>(
+        std::sqrt(static_cast<double>(w) * static_cast<double>(h) / 12000.0)));
+
+    std::vector<PSample> pts;
+    pts.reserve(16384);
+    for (int y = stride / 2; y < h; y += stride) {
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        const uchar* vRow = valid.ptr<uchar>(y);
+        const uchar* tRow = texOk.ptr<uchar>(y);
+        for (int x = stride / 2; x < w; x += stride) {
+            if (!vRow[x] || !tRow[x]) continue;
+            pts.push_back({ static_cast<float>(x), static_cast<float>(y), f[x][0], f[x][1] });
+        }
+    }
+
+    const int n = static_cast<int>(pts.size());
+    if (n < kMinSamples) return pm;
+
+    uint32_t rng = 0xA511E9B3u;
+    auto next = [&rng]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    // 2 * triangle area must exceed this, or the four points are (nearly) collinear.
+    const float minCross = 0.004f * static_cast<float>(w) * static_cast<float>(h);
+    auto cross = [](const PSample& a, const PSample& b, const PSample& c) {
+        return std::fabs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+    };
+
+    double bestH[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    int bestCount = 0;
+
+    for (int it = 0; it < 64; ++it) {
+        int idx[4];
+        for (int k = 0; k < 4; ++k) idx[k] = static_cast<int>(next() % static_cast<uint32_t>(n));
+        if (idx[0] == idx[1] || idx[0] == idx[2] || idx[0] == idx[3] ||
+            idx[1] == idx[2] || idx[1] == idx[3] || idx[2] == idx[3]) continue;
+
+        const PSample& a = pts[idx[0]];
+        const PSample& b = pts[idx[1]];
+        const PSample& c = pts[idx[2]];
+        const PSample& d = pts[idx[3]];
+        if (cross(a, b, c) < minCross || cross(a, b, d) < minCross ||
+            cross(a, c, d) < minCross || cross(b, c, d) < minCross) continue;
+
+        cv::Point2f src[4], dst[4];
+        for (int k = 0; k < 4; ++k) {
+            const PSample& q = pts[idx[k]];
+            src[k] = cv::Point2f(q.x, q.y);
+            dst[k] = cv::Point2f(q.x + q.fx, q.y + q.fy);
+        }
+
+        Mat Hm;
+        try {
+            Hm = cv::getPerspectiveTransform(src, dst);
+        } catch (const cv::Exception&) {
+            continue;
+        }
+        if (Hm.empty() || Hm.type() != CV_64F || Hm.rows != 3 || Hm.cols != 3) continue;
+
+        double H[9];
+        bool finite = true;
+        for (int k = 0; k < 9; ++k) {
+            H[k] = Hm.at<double>(k / 3, k % 3);
+            if (!std::isfinite(H[k])) finite = false;
+        }
+        if (!finite) continue;
+
+        int count = 0;
+        for (const PSample& s : pts) {
+            if (planeInlier(H, s)) ++count;
+        }
+        if (count > bestCount) {
+            bestCount = count;
+            for (int k = 0; k < 9; ++k) bestH[k] = H[k];
+        }
+    }
+
+    if (static_cast<float>(bestCount) < kMinInlierFrac * static_cast<float>(n)) return pm;
+
+    pm.ok = true;
+    pm.inlierFrac = static_cast<float>(bestCount) / static_cast<float>(n);
+    for (int k = 0; k < 9; ++k) pm.H[k] = bestH[k];
+    return pm;
+}
+
+static void fillRejectedWithPlane(const PlaneMotion& pm, Mat& flow, Mat& valid) {
+    for (int y = 0; y < flow.rows; ++y) {
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        uchar* v = valid.ptr<uchar>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            if (v[x]) continue;
+            double px, py;
+            if (!planePredict(pm.H, static_cast<float>(x), static_cast<float>(y), px, py)) continue;
+            f[x] = cv::Vec2f(static_cast<float>(px), static_cast<float>(py));
+            v[x] = 255;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static overlays (banners, text, translucent GUI)
+// ---------------------------------------------------------------------------
+
+static inline float smooth01(float x, float lo, float hi) {
+    const float t = std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Builds absolute sampling coordinates (x + fx, y + fy) for cv::remap.
+static Mat flowToMap(const Mat& flow) {
+    Mat map(flow.size(), CV_32FC2);
+    for (int y = 0; y < flow.rows; ++y) {
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        cv::Vec2f* m = map.ptr<cv::Vec2f>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            const bool ok = std::isfinite(f[x][0]) && std::isfinite(f[x][1]);
+            m[x] = cv::Vec2f(static_cast<float>(x) + (ok ? f[x][0] : 0.0f),
+                             static_cast<float>(y) + (ok ? f[x][1] : 0.0f));
+        }
+    }
+    return map;
+}
+
+// alpha (CV_32F, 0..1): how much a pixel is covered by something that does not
+// move. 1 = opaque static content, 0 = nothing static on top, in between =
+// translucent.
+//
+// fwd / back are the RAW full-resolution DIS flows (curr->next, curr->prev),
+// not the consistency-filtered ones. A small logo is swallowed by the
+// background motion, so its flow is "valid" and large: using flow to veto the
+// overlay (the old behaviour) hid exactly the overlays that matter. Instead the
+// flow is used as the *scene motion hypothesis*, and a pixel is an overlay when
+// "stayed put" explains the three frames clearly better than "moved with the
+// scene" (see the constants above).
+static void buildOverlayAlpha(const Mat& prev, const Mat& curr, const Mat& next,
+                              const Mat& fwd, const Mat& back, Mat& alpha) {
+    CV_Assert(prev.type() == CV_8UC1 && curr.type() == CV_8UC1 && next.type() == CV_8UC1);
+    CV_Assert(fwd.type() == CV_32FC2 && back.type() == CV_32FC2);
+
+    // prev / next warped onto curr by the scene flow.
+    Mat warpPrev, warpNext;
+    cv::remap(prev, warpPrev, flowToMap(back), cv::noArray(),
+              cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::remap(next, warpNext, flowToMap(fwd), cv::noArray(),
+              cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+
+    Mat raw(curr.size(), CV_32F);
+    cv::parallel_for_(cv::Range(0, curr.rows), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const uchar* c  = curr.ptr<uchar>(y);
+            const uchar* p  = prev.ptr<uchar>(y);
+            const uchar* n  = next.ptr<uchar>(y);
+            const uchar* wp = warpPrev.ptr<uchar>(y);
+            const uchar* wn = warpNext.ptr<uchar>(y);
+            float* a = raw.ptr<float>(y);
+            for (int x = 0; x < curr.cols; ++x) {
+                const int cc = c[x];
+                const float z = static_cast<float>(std::max(std::abs(cc - p[x]),  std::abs(cc - n[x])));
+                const float m = static_cast<float>(std::max(std::abs(cc - wp[x]), std::abs(cc - wn[x])));
+                const float sum = z + m;
+                const float evidence = smooth01(sum, 0.5f * kOvGate, kOvGate);
+                const float ratio = z / (sum + 1e-3f);
+                a[x] = (1.0f - smooth01(ratio, kOvRatioLo, kOvRatioHi)) * evidence;
+            }
+        }
+    });
+
+    // Light cleanup. Deliberately NOT a big box filter: logos are thin, and a
+    // 5x5 average with the moving background around them wipes them out.
+    //   3x3 smooth -> grayscale close (joins glyph strokes) -> 3x3 smooth
+    const Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+    Mat tmp;
+    cv::boxFilter(raw, tmp, -1, cv::Size(3, 3));
+    cv::morphologyEx(tmp, tmp, cv::MORPH_CLOSE, k5);
+    cv::boxFilter(tmp, alpha, -1, cv::Size(3, 3));
+
+    // Drop specks: connected regions (alpha > 0.5) smaller than kOverlayMinAreaPx.
+    Mat bin, labels, stats, centroids;
+    cv::compare(alpha, 0.5, bin, cv::CMP_GT);
+    const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids, 8, CV_32S);
+    if (n <= 1) {
+        alpha.setTo(0.0f);
+        return;
+    }
+    std::vector<uchar> keep(static_cast<size_t>(n), 0);
+    for (int i = 1; i < n; ++i) {
+        if (stats.at<int>(i, cv::CC_STAT_AREA) >= kOverlayMinAreaPx) keep[i] = 255;
+    }
+    Mat keepMask(alpha.size(), CV_8UC1);
+    for (int y = 0; y < keepMask.rows; ++y) {
+        const int* l = labels.ptr<int>(y);
+        uchar* k = keepMask.ptr<uchar>(y);
+        for (int x = 0; x < keepMask.cols; ++x) k[x] = keep[static_cast<size_t>(l[x])];
+    }
+    cv::dilate(keepMask, keepMask, k5);   // keep the soft edge of the surviving regions
+    Mat dropMask;
+    cv::compare(keepMask, 0, dropMask, cv::CMP_EQ);
+    alpha.setTo(0.0f, dropMask);
+}
+
+// Throws away the flow wherever alpha > thr.
+static void invalidateWhere(const Mat& alpha, float thr, Mat& flow, Mat& valid) {
+    for (int y = 0; y < flow.rows; ++y) {
+        const float* a = alpha.ptr<float>(y);
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        uchar* v = valid.ptr<uchar>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            if (a[x] > thr) {
+                v[x] = 0;
+                f[x] = cv::Vec2f(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+// Blur strength follows how much of the pixel is NOT covered by the overlay:
+// opaque overlay -> vector 0 (text stays sharp), translucent -> partial blur.
+static void scaleByOpacity(const Mat& alpha, Mat& flow) {
+    for (int y = 0; y < flow.rows; ++y) {
+        const float* a = alpha.ptr<float>(y);
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            f[x] *= (1.0f - std::clamp(a[x], 0.0f, 1.0f));
+        }
+    }
+}
+
+// Smooth interpolation of the rejected pixels inside `region` from all valid
+// pixels (push-pull pyramid): works over any distance, so it can cross a banner
+// that covers half the screen, unlike the nearest-pixel fill.
+// Entries of `flow` where valid == 0 must be (0, 0).
+static void pushPullFill(Mat& flow, Mat& valid, const Mat& region) {
+    if (cv::countNonZero(valid) == 0) return;
+
+    std::vector<Mat> fl, wt;   // premultiplied flow (flow * weight) and weight
+    {
+        Mat w0;
+        valid.convertTo(w0, CV_32F, 1.0 / 255.0);
+        Mat f0(flow.size(), CV_32FC2);
+        for (int y = 0; y < flow.rows; ++y) {
+            const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+            const float* w = w0.ptr<float>(y);
+            cv::Vec2f* o = f0.ptr<cv::Vec2f>(y);
+            for (int x = 0; x < flow.cols; ++x) o[x] = f[x] * w[x];
+        }
+        fl.push_back(f0);
+        wt.push_back(w0);
+    }
+
+    while (std::min(fl.back().rows, fl.back().cols) > 4 && fl.size() < 14) {
+        const cv::Size sz((fl.back().cols + 1) / 2, (fl.back().rows + 1) / 2);
+        Mat fd, wd;
+        cv::resize(fl.back(), fd, sz, 0, 0, cv::INTER_AREA);
+        cv::resize(wt.back(), wd, sz, 0, 0, cv::INTER_AREA);
+        fl.push_back(fd);
+        wt.push_back(wd);
+    }
+
+    Mat accF = fl.back();
+    Mat accW = wt.back();
+    for (int l = static_cast<int>(fl.size()) - 2; l >= 0; --l) {
+        Mat upF, upW;
+        cv::resize(accF, upF, fl[l].size(), 0, 0, cv::INTER_LINEAR);
+        cv::resize(accW, upW, wt[l].size(), 0, 0, cv::INTER_LINEAR);
+
+        Mat nF(fl[l].size(), CV_32FC2), nW(wt[l].size(), CV_32F);
+        for (int y = 0; y < nF.rows; ++y) {
+            const cv::Vec2f* of = fl[l].ptr<cv::Vec2f>(y);
+            const float* ow = wt[l].ptr<float>(y);
+            const cv::Vec2f* uf = upF.ptr<cv::Vec2f>(y);
+            const float* uw = upW.ptr<float>(y);
+            cv::Vec2f* rf = nF.ptr<cv::Vec2f>(y);
+            float* rw = nW.ptr<float>(y);
+            for (int x = 0; x < nF.cols; ++x) {
+                const float inv = 1.0f - std::min(1.0f, ow[x]);
+                rf[x] = of[x] + uf[x] * inv;
+                rw[x] = ow[x] + uw[x] * inv;
+            }
+        }
+        accF = nF;
+        accW = nW;
+    }
+
+    for (int y = 0; y < flow.rows; ++y) {
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        uchar* v = valid.ptr<uchar>(y);
+        const uchar* r = region.ptr<uchar>(y);
+        const cv::Vec2f* af = accF.ptr<cv::Vec2f>(y);
+        const float* aw = accW.ptr<float>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            if (v[x] || !r[x] || !(aw[x] > 1e-6f)) continue;
+            f[x] = af[x] / aw[x];
+            v[x] = 255;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edge-aware smoothing
+// ---------------------------------------------------------------------------
+
+// Smooths the *valid* vectors only (rows in parallel).
+//  - Pixels still marked invalid stay (0, 0).
+//  - Valid zero vectors (static pixels) take part in the average.
+//  - Each pixel gets a ROBUST reference vector: the median of its 3x3 neighbours
+//    that look like it in the guide image. Neighbours are weighted against that
+//    reference, not against the pixel's own (possibly wrong) vector, so a single
+//    outlier is pulled back to its surroundings instead of being kept.
+//  - Neighbours whose vector differs a lot from the reference, or whose gray
+//    value differs a lot from the centre's, get a low weight, so foreground and
+//    background are not blended across edges.
+//  - Fast pixels (> kFastSpeedPx) use a larger window.
+//  - Isolated near-zero vectors (< kSkipSmoothPx, with static neighbours) are
+//    copied as they are.
+//  guide : full-resolution CV_8UC1 frame the flow belongs to.
+static void smoothValidVectors(const Mat& in, const Mat& valid, const Mat& guide, Mat& out) {
+    CV_Assert(in.type() == CV_32FC2 && valid.type() == CV_8UC1 && guide.type() == CV_8UC1);
+    CV_Assert(in.size() == valid.size() && in.size() == guide.size());
+
+    out = Mat::zeros(in.size(), CV_32FC2);
+
+    // Spatial kernels, computed once.
+    constexpr int kSlowSize = 2 * kRadius + 1;
+    constexpr int kFastSize = 2 * kRadiusFast + 1;
+    float tabSlow[kSlowSize * kSlowSize];
+    float tabFast[kFastSize * kFastSize];
+
+    for (int ky = -kRadius; ky <= kRadius; ++ky)
+        for (int kx = -kRadius; kx <= kRadius; ++kx)
+            tabSlow[(ky + kRadius) * kSlowSize + (kx + kRadius)] =
+                std::exp(-static_cast<float>(kx * kx + ky * ky) / 3.0f);
+
+    for (int ky = -kRadiusFast; ky <= kRadiusFast; ++ky)
+        for (int kx = -kRadiusFast; kx <= kRadiusFast; ++kx)
+            tabFast[(ky + kRadiusFast) * kFastSize + (kx + kRadiusFast)] =
+                std::exp(-static_cast<float>(kx * kx + ky * ky) / 12.0f);
+
+    const int rows = in.rows;
+    const int cols = in.cols;
+    const float invG2 = 1.0f / (kGuideSigma * kGuideSigma);
+    const int simThresh = static_cast<int>(2.0f * kGuideSigma);
+    constexpr float kStaticNeighbourPx = 4.0f * kSkipSmoothPx;
+
+    cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& rg) {
+        for (int y = rg.start; y < rg.end; ++y) {
+            const cv::Vec2f* inRow = in.ptr<cv::Vec2f>(y);
+            const uchar* validRow = valid.ptr<uchar>(y);
+            const uchar* gRow = guide.ptr<uchar>(y);
+            cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
+
+            for (int x = 0; x < cols; ++x) {
+                if (!validRow[x]) continue;
+
+                const cv::Vec2f c = inRow[x];
+                const float cLen = std::sqrt(c[0] * c[0] + c[1] * c[1]);
+
+                if (cLen < kSkipSmoothPx) {
+                    // Static pixel. Copy it, unless it sits inside moving
+                    // pixels (then it is probably a hole and goes through the
+                    // full path below).
+                    bool isolated = true;
+                    const int nx[4] = { x - 1, x + 1, x,     x     };
+                    const int ny[4] = { y,     y,     y - 1, y + 1 };
+                    for (int k = 0; k < 4 && isolated; ++k) {
+                        if (nx[k] < 0 || nx[k] >= cols || ny[k] < 0 || ny[k] >= rows) continue;
+                        if (!valid.at<uchar>(ny[k], nx[k])) continue;
+                        const cv::Vec2f& nv = in.at<cv::Vec2f>(ny[k], nx[k]);
+                        if (std::sqrt(nv[0] * nv[0] + nv[1] * nv[1]) > kStaticNeighbourPx)
+                            isolated = false;
+                    }
+                    if (isolated) {
+                        o[x] = c;
+                        continue;
+                    }
+                }
+
+                const int gc = gRow[x];
+
+                // Robust reference: median of the 3x3 neighbours that match the
+                // centre in the guide image (centre included).
+                float mx[9], my[9];
+                int n = 0;
+                for (int ky = -1; ky <= 1; ++ky) {
+                    const int yy = y + ky;
+                    if (yy < 0 || yy >= rows) continue;
+                    const cv::Vec2f* row = in.ptr<cv::Vec2f>(yy);
+                    const uchar* vRow = valid.ptr<uchar>(yy);
+                    const uchar* gr = guide.ptr<uchar>(yy);
+                    for (int kx = -1; kx <= 1; ++kx) {
+                        const int xx = x + kx;
+                        if (xx < 0 || xx >= cols || !vRow[xx]) continue;
+                        if (std::abs(static_cast<int>(gr[xx]) - gc) > simThresh) continue;
+                        mx[n] = row[xx][0];
+                        my[n] = row[xx][1];
+                        ++n;
+                    }
+                }
+                cv::Vec2f ref = c;
+                if (n >= 3) {
+                    std::nth_element(mx, mx + n / 2, mx + n);
+                    std::nth_element(my, my + n / 2, my + n);
+                    ref = cv::Vec2f(mx[n / 2], my[n / 2]);
+                }
+                const float refLen = std::sqrt(ref[0] * ref[0] + ref[1] * ref[1]);
+
+                const bool fast = refLen > kFastSpeedPx;
+                const int rad = fast ? kRadiusFast : kRadius;
+                const int tabSize = 2 * rad + 1;
+                const float* tab = fast ? tabFast : tabSlow;
+
+                const float s = 0.15f * refLen + 1.0f;
+                const float invS2 = 1.0f / (s * s);
+
+                float sumX = 0.0f;
+                float sumY = 0.0f;
+                float weightSum = 0.0f;
+
+                for (int ky = -rad; ky <= rad; ++ky) {
+                    const int yy = y + ky;
+                    if (yy < 0 || yy >= rows) continue;
+
+                    const cv::Vec2f* row = in.ptr<cv::Vec2f>(yy);
+                    const uchar* vRow = valid.ptr<uchar>(yy);
+                    const uchar* gr = guide.ptr<uchar>(yy);
+
+                    for (int kx = -rad; kx <= rad; ++kx) {
+                        const int xx = x + kx;
+                        if (xx < 0 || xx >= cols) continue;
+                        if (!vRow[xx]) continue;
+
+                        const cv::Vec2f v = row[xx];
+                        const float dx = v[0] - ref[0];
+                        const float dy = v[1] - ref[1];
+                        const float dg = static_cast<float>(static_cast<int>(gr[xx]) - gc);
+
+                        const float range = 1.0f / (1.0f + (dx * dx + dy * dy) * invS2);
+                        const float guideW = 1.0f / (1.0f + dg * dg * invG2);
+                        const float weight = tab[(ky + rad) * tabSize + (kx + rad)] * range * guideW;
+
+                        sumX += v[0] * weight;
+                        sumY += v[1] * weight;
+                        weightSum += weight;
+                    }
+                }
+
+                o[x] = (weightSum > 1e-6f)
+                           ? cv::Vec2f(sumX / weightSum, sumY / weightSum)
+                           : ref;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Public API (plain C++; replaces the former JNI entry points)
+// ---------------------------------------------------------------------------
+
+namespace ovb {
+
+namespace {
+void setError(std::string* err, const char* msg) {
+    if (err) *err = msg;
+}
+}  // namespace
+
+bool flowInit(std::string* err) {
+    try {
+        std::lock_guard<std::mutex> lock(flowMutex);
+        applyDisSettings();
+        cache = FlowCache();   // settings may have changed: drop cached flows
+        return true;
+    } catch (const std::exception& e) {
+        setError(err, e.what());
+        return false;
+    } catch (...) {
+        setError(err, "unknown error in flowInit");
+        return false;
+    }
+}
+
+// Switches overlay tracking / fine-detail mode. Cheap when nothing changed, so
+// it is fine to call at the start of every export / preview.
+bool flowConfigure(bool overlayTracking, bool fineDetail, std::string* err) {
+    try {
+        std::lock_guard<std::mutex> lock(flowMutex);
+        if (overlayTracking == gOverlay && fineDetail == gFine) return true;
+        gOverlay = overlayTracking;
+        gFine = fineDetail;
+        if (disFlow) applyDisSettings();   // otherwise flowInit will do it
+        cache = FlowCache();               // flows depend on these settings
+        return true;
+    } catch (const std::exception& e) {
+        setError(err, e.what());
+        return false;
+    } catch (...) {
+        setError(err, "unknown error in flowConfigure");
+        return false;
+    }
+}
+
+bool flowComputeBidirectional(const uint8_t* prevPtr, const uint8_t* currPtr, const uint8_t* nextPtr,
+                              int width, int height, float sensitivity,
+                              float* outVectors, size_t outFloatCapacity,
+                              std::string* err) {
+    if (!prevPtr || !currPtr || !nextPtr || !outVectors) {
+        setError(err, "null buffer");
+        return false;
+    }
+    if (width <= 0 || height <= 0) {
+        setError(err, "bad size");
+        return false;
+    }
+
+    // 64-bit math so large frames can't overflow the size checks.
+    const int64_t px = static_cast<int64_t>(width) * height;
+    if (px * 4 > INT32_MAX) {
+        setError(err, "frame too large");
+        return false;
+    }
+    if (outFloatCapacity < static_cast<size_t>(px) * 4) {
+        setError(err, "output buffer too small");
+        return false;
+    }
+
+    if (!std::isfinite(sensitivity)) sensitivity = 0.5f;
+    sensitivity = std::clamp(sensitivity, 0.0f, 1.0f);
+
+    try {
+        std::lock_guard<std::mutex> lock(flowMutex);
+
+        if (!disFlow) {
+            setError(err, "flowInit not called");
+            return false;
+        }
+
+        // The cache keeps (resized) copies of these frames, and the caller reuses its
+        // buffers between calls, so always copy them into our own Mats.
+        Mat prevGray(height, width, CV_8UC1);
+        Mat currGray(height, width, CV_8UC1);
+        Mat nextGray(height, width, CV_8UC1);
+        std::memcpy(prevGray.data, prevPtr, static_cast<size_t>(px));
+        std::memcpy(currGray.data, currPtr, static_cast<size_t>(px));
+        std::memcpy(nextGray.data, nextPtr, static_cast<size_t>(px));
+
+        // --- Optical flow at reduced resolution -------------------------------
+        const float fs = flowScaleNow();
+        const bool scaled = fs < 0.999f;
+        const int sw = scaled ? std::min(width,  std::max(32, cvRound(static_cast<double>(width)  * fs))) : width;
+        const int sh = scaled ? std::min(height, std::max(32, cvRound(static_cast<double>(height) * fs))) : height;
+
+        Mat prevS, currS, nextS;
+        if (scaled) {
+            cv::resize(prevGray, prevS, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::resize(currGray, currS, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::resize(nextGray, nextS, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        } else {
+            prevS = prevGray;
+            currS = currGray;
+            nextS = nextGray;
+        }
+
+        // All flows are CV_32FC2 (x, y per pixel). Outputs start empty, so DIS
+        // does not treat them as an initial flow.
+        Mat fwdS, backS, fwdCheckS, backCheckS;
+        bool reused = false;
+
+        if (cache.valid && sameBytes(cache.curr, currS) &&
+            sameBytes(cache.prev, prevS) && sameBytes(cache.next, nextS)) {
+            // Same three frames as last time: nothing to recompute.
+            fwdS = cache.fwd;
+            backS = cache.back;
+            fwdCheckS = cache.fwdCheck;
+            backCheckS = cache.backCheck;
+            reused = true;
+        } else if (cache.valid && sameBytes(cache.curr, prevS) && sameBytes(cache.next, currS)) {
+            // Window slid forward by one frame: the previous call already
+            // computed curr->prev (as its fwdCheck) and prev->curr (as its fwd).
+            backS = cache.fwdCheck;       // curr -> prev
+            backCheckS = cache.fwd;       // prev -> curr
+            cache.valid = false;
+            disFlow->calc(currS, nextS, fwdS);        // curr -> next
+            disFlow->calc(nextS, currS, fwdCheckS);   // next -> curr
+            reused = true;
+        }
+
+        if (!reused) {
+            cache.valid = false;
+            disFlow->calc(currS, nextS, fwdS);        // curr -> next
+            disFlow->calc(currS, prevS, backS);       // curr -> prev
+            disFlow->calc(nextS, currS, fwdCheckS);   // next -> curr
+            disFlow->calc(prevS, currS, backCheckS);  // prev -> curr
+        }
+
+        cache.prev = prevS;
+        cache.curr = currS;
+        cache.next = nextS;
+        cache.fwd = fwdS;
+        cache.back = backS;
+        cache.fwdCheck = fwdCheckS;
+        cache.backCheck = backCheckS;
+        cache.valid = true;
+
+        // Back to full resolution (vectors scaled to full-resolution pixels).
+        const Mat flowFwd       = upscaleFlow(fwdS,       width, height);
+        const Mat flowBack      = upscaleFlow(backS,      width, height);
+        const Mat flowFwdCheck  = upscaleFlow(fwdCheckS,  width, height);
+        const Mat flowBackCheck = upscaleFlow(backCheckS, width, height);
+
+        // Placeholder mapping: higher sensitivity = stricter consistency check
+        // (4.0 px tolerance at 0.0, 0.5 px at 1.0). Adjust to taste.
+        const float thresh = 4.0f - 3.5f * sensitivity;
+
+        const float maxMag = kMaxMagFrac * static_cast<float>(std::max(width, height));
+        const float maxMag2 = maxMag * maxMag;
+
+        Mat fwdOk, backOk, fwdValid, backValid;
+        consistencyFilter(flowFwd, flowFwdCheck, thresh, maxMag2, fwdOk, fwdValid);
+        consistencyFilter(flowBack, flowBackCheck, thresh, maxMag2, backOk, backValid);
+
+        // 1) Fit the camera model from *measured* vectors only (before any
+        //    filling), so borrowed or guessed vectors cannot bias it.
+        // 0) Static overlays: find them, and throw away their flow. Their
+        //    (valid, zero) vectors would otherwise dominate the camera-model
+        //    fit and be mistaken for "the scene does not move".
+        Mat alphaEff;
+        if (gOverlay) {
+            // Uses the RAW flows (flowFwd / flowBack): see buildOverlayAlpha.
+            buildOverlayAlpha(prevGray, currGray, nextGray, flowFwd, flowBack, alphaEff);
+            invalidateWhere(alphaEff, kOverlayInvalidAlpha, fwdOk,  fwdValid);
+            invalidateWhere(alphaEff, kOverlayInvalidAlpha, backOk, backValid);
+        }
+
+        GlobalMotion gFwd, gBack;
+        PlaneMotion pFwd, pBack;
+        if (kUseGlobalFallback) {
+            Mat texOk;
+            buildTextureMask(currGray, texOk);
+            gFwd  = estimateGlobalMotion(fwdOk,  fwdValid,  texOk);
+            gBack = estimateGlobalMotion(backOk, backValid, texOk);
+            if (gFine) {
+                pFwd  = estimatePlaneMotion(fwdOk,  fwdValid,  texOk);
+                pBack = estimatePlaneMotion(backOk, backValid, texOk);
+            }
+        }
+
+        // 2) Borrow from the other direction where only one passed.
+        if (kUseCrossFill) {
+            crossFill(fwdOk, fwdValid, backOk, backValid);
+        }
+
+        // 2b) Overlay region (+ margin): interpolate smoothly from everything
+        //     around it, however far that is.
+        if (gOverlay) {
+            Mat ov;
+            cv::compare(alphaEff, 0.1, ov, cv::CMP_GT);
+            cv::dilate(ov, ov, cv::getStructuringElement(
+                cv::MORPH_RECT, cv::Size(kOverlayMargin, kOverlayMargin)));
+            pushPullFill(fwdOk,  fwdValid,  ov);
+            pushPullFill(backOk, backValid, ov);
+        }
+
+        // 3) Rejected pixels near valid ones copy the nearest valid vector
+        //    (keeps fast objects' interiors moving with the object).
+        fillRejectedNearest(fwdOk,  fwdValid,  kFillMaxDistPx);
+        fillRejectedNearest(backOk, backValid, kFillMaxDistPx);
+
+        // 4) Whatever is still rejected (far from any valid vector) gets the
+        //    camera's motion.
+        if (kUseGlobalFallback) {
+            // Perspective (road) model wins when it explains clearly more
+            // vectors than the affine camera model.
+            if (pFwd.ok && (!gFwd.ok || pFwd.inlierFrac > 1.1f * gFwd.inlierFrac))
+                fillRejectedWithPlane(pFwd, fwdOk, fwdValid);
+            else if (gFwd.ok)
+                fillRejectedWithGlobal(gFwd, fwdOk, fwdValid);
+
+            if (pBack.ok && (!gBack.ok || pBack.inlierFrac > 1.1f * gBack.inlierFrac))
+                fillRejectedWithPlane(pBack, backOk, backValid);
+            else if (gBack.ok)
+                fillRejectedWithGlobal(gBack, backOk, backValid);
+        }
+
+        Mat fwdSmoothed, backSmoothed;
+        smoothValidVectors(fwdOk,  fwdValid,  currGray, fwdSmoothed);
+        smoothValidVectors(backOk, backValid, currGray, backSmoothed);
+
+        // Opaque overlay -> no blur on it (text stays sharp); translucent -> partial.
+        if (gOverlay) {
+            scaleByOpacity(alphaEff, fwdSmoothed);
+            scaleByOpacity(alphaEff, backSmoothed);
+        }
+
+        // Interleave as fx, fy, bx, by per pixel (CV_32FC4).
+        // `src` channels are numbered across the array: fwd = 0,1 and back = 2,3.
+        const Mat src[2] = { fwdSmoothed, backSmoothed };
+        Mat merged(height, width, CV_32FC4);
+        const int fromTo[] = { 0, 0, 1, 1, 2, 2, 3, 3 };
+        cv::mixChannels(src, 2, &merged, 1, fromTo, 4);
+
+        CV_Assert(merged.isContinuous() &&
+                  static_cast<int64_t>(merged.total()) * merged.channels() == px * 4);
+
+        std::memcpy(outVectors, merged.data, static_cast<size_t>(px) * 4 * sizeof(float));
+        return true;
+    } catch (const std::exception& e) {   // also catches cv::Exception and bad_alloc
+        {
+            std::lock_guard<std::mutex> lock(flowMutex);
+            cache.valid = false;          // never keep a half-finished cache
+        }
+        setError(err, e.what());
+        return false;
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(flowMutex);
+            cache.valid = false;
+        }
+        setError(err, "unknown error in flowComputeBidirectional");
+        return false;
+    }
+}
+
+}  // namespace ovb
