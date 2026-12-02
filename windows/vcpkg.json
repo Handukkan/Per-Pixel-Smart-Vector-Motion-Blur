@@ -1,0 +1,13 @@
+{
+  "name": "openvectorblur-windows",
+  "version-string": "1.2.0-win1",
+  "description": "OpenVectorBlur for Windows - per-pixel vector motion blur",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [ "jpeg", "png" ]
+    }
+  ]
+}
