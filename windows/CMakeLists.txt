@@ -1,7 +1,7 @@
 # OpenVectorBlur - Windows port.
 #
-# STAGE 2 VERSION: builds only the optical-flow core and its test program.
-# The GUI, renderer and FFmpeg video I/O are added in later stages (full file in stage 6).
+# STAGE 3 VERSION: optical-flow core, GPU blur renderer, and their test programs.
+# FFmpeg video I/O and the GUI are added in later stages (final file in stage 6).
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenVectorBlurWindows VERSION 1.2.0 LANGUAGES C CXX)
@@ -28,16 +28,34 @@ foreach(_m core imgproc video imgcodecs)
     endif()
 endforeach()
 
-# ---- core: optical flow engine (OpenCV only, no GUI) ----------------------
-add_library(ovb_core STATIC core/flow_engine.cpp)
-target_include_directories(ovb_core PUBLIC core)
-target_link_libraries(ovb_core PUBLIC ${OpenCV_LIBS})
-target_compile_definitions(ovb_core PUBLIC NOMINMAX)
+find_package(OpenGL REQUIRED)
+find_package(GLEW REQUIRED)
+find_package(glfw3 CONFIG REQUIRED)
+
+# Flags shared by every target.
+add_library(ovb_options INTERFACE)
+target_compile_definitions(ovb_options INTERFACE NOMINMAX)
 if(MSVC)
     # /fp:precise is the MSVC default; spelled out because the Android build used -ffast-math.
-    target_compile_options(ovb_core PUBLIC /O2 /fp:precise /utf-8 /W3 /EHsc /MP)
+    target_compile_options(ovb_options INTERFACE /utf-8 /W3 /EHsc /MP /fp:precise)
 endif()
 
-# ---- test program --------------------------------------------------------
+# ---- core: optical flow engine (OpenCV only, no GUI, no OpenGL) -------------------------
+add_library(ovb_flow STATIC core/flow_engine.cpp)
+target_include_directories(ovb_flow PUBLIC core)
+target_link_libraries(ovb_flow PUBLIC ovb_options ${OpenCV_LIBS})
+
+# ---- core: GPU blur renderer (OpenGL 3.3 core via GLEW; the caller owns the context) ----
+add_library(ovb_render STATIC core/blur_renderer.cpp)
+target_include_directories(ovb_render PUBLIC core)
+# The vcpkg static triplet links GLEW statically.
+target_compile_definitions(ovb_render PUBLIC GLEW_STATIC)
+target_link_libraries(ovb_render PUBLIC ovb_options GLEW::GLEW OpenGL::GL)
+
+# ---- test programs ----------------------------------------------------------------------
 add_executable(flow_test tests/flow_test.cpp)
-target_link_libraries(flow_test PRIVATE ovb_core)
+target_link_libraries(flow_test PRIVATE ovb_flow)
+
+add_executable(renderer_test tests/renderer_test.cpp tests/renderer_checks.cpp)
+target_include_directories(renderer_test PRIVATE tests)
+target_link_libraries(renderer_test PRIVATE ovb_render glfw)

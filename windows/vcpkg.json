@@ -8,6 +8,8 @@
       "name": "opencv4",
       "default-features": false,
       "features": [ "jpeg", "png" ]
-    }
+    },
+    "glew",
+    "glfw3"
   ]
 }
