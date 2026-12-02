@@ -1,0 +1,47 @@
+# INTERIM workflow (stage 2): compiles the optical-flow core and runs its self-test
+# on a Windows runner. It is replaced by .github/workflows/windows.yml in stage 6.
+name: Windows flow-engine test (interim)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-flow-test.yml'
+
+jobs:
+  flow-test:
+    runs-on: windows-latest
+    env:
+      TRIPLET: x64-windows-static-release
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create vcpkg binary cache folder
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ env.TRIPLET }}-${{ hashFiles('windows/vcpkg.json', 'windows/triplets/**') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ env.TRIPLET }}-
+
+      - name: Configure (vcpkg installs OpenCV on the first run - this is the slow step)
+        shell: pwsh
+        run: |
+          cmake -S windows -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$env:TRIPLET" `
+            -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}/windows/triplets"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Run self-test
+        shell: pwsh
+        run: ./build/Release/flow_test.exe
