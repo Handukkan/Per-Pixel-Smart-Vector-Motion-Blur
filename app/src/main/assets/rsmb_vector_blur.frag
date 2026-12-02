@@ -21,6 +21,19 @@ const float BACK_SIGN = 1.0;
 // differently-moving neighbours from bleeding into fast pixels.
 const float SPEED_SELECTIVITY = 2.5;
 
+// A tap that is (almost) static while the center pixel is clearly moving is most
+// likely a sharp GUI / overlay pixel. Letting it in smears the GUI colour into
+// the background (halo), so such taps are strongly down-weighted.
+const float STATIC_TAP_PX      = 0.75;   // tap speed below this = "static"
+const float MOVING_CENTER_PX   = 3.0;    // center speed above this = "moving"
+const float STATIC_TAP_PENALTY = 0.15;   // weight multiplier for those taps
+
+float staticTapFactor(float tapSpeed, float centerSpeed) {
+    float tapStatic  = 1.0 - smoothstep(0.5 * STATIC_TAP_PX, STATIC_TAP_PX, tapSpeed);
+    float ctrMoving  = smoothstep(0.5 * MOVING_CENTER_PX, MOVING_CENTER_PX, centerSpeed);
+    return mix(1.0, STATIC_TAP_PENALTY, tapStatic * ctrMoving);
+}
+
 // Unfiltered vector fetch: LINEAR filtering would blend foreground and
 // background vectors at edges and invent in-between motions.
 vec4 fetchVec(vec2 uv, vec2 flowSize) {
@@ -79,6 +92,7 @@ void main() {
             // Speed similarity, normalized by the center speed so it behaves
             // the same for a 2px move and a 60px move.
             float w = exp(-SPEED_SELECTIVITY * abs(length(sPx) - centerSpeedF) / (centerSpeedF + 1.0));
+            w *= staticTapFactor(length(sPx), centerSpeedF);
             accum += texture(uCurrentFrame, uvF) * w;
             totalWeight += w;
         }
@@ -88,6 +102,7 @@ void main() {
         if (uvB.x >= 0.0 && uvB.x <= 1.0 && uvB.y >= 0.0 && uvB.y <= 1.0) {
             vec2 sPx = fetchVec(uvB, flowSize).ba * flowScale;
             float w = exp(-SPEED_SELECTIVITY * abs(length(sPx) - centerSpeedB) / (centerSpeedB + 1.0));
+            w *= staticTapFactor(length(sPx), centerSpeedB);
             accum += texture(uCurrentFrame, uvB) * w;
             totalWeight += w;
         }
