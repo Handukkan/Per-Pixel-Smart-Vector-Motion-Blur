@@ -3,7 +3,11 @@
 name: Windows flow-engine test (interim)
 
 on:
-  workflow_dispatch
+  workflow_dispatch:
+  push:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows-flow-test.yml'
 
 jobs:
   flow-test:
