@@ -1,10 +1,17 @@
-# INTERIM workflow (stages 2-3): compiles the optical-flow core and the GPU renderer, runs the
-# flow self-test on a Windows runner, and publishes the test programs as an artifact so they can
-# be run on a PC with a real GPU. It is replaced by .github/workflows/windows.yml in stage 6.
+# INTERIM workflow (stages 2-4): compiles the core modules and runs the tests that need no GPU.
+# It is replaced by .github/workflows/windows.yml in stage 6.
+#
+# The test programs, the test clips and the videos written by the CI run are uploaded as the
+# artifact "OpenVectorBlur-test-tools", so they can be run on a PC with a real GPU.
 name: Windows core tests (interim)
 
 on:
   workflow_dispatch:
+    inputs:
+      hwenc:
+        description: 'Build FFmpeg with the hardware encoders NVENC / AMF / Quick Sync (untick if the FFmpeg build fails)'
+        type: boolean
+        default: true
   push:
     paths:
       - 'windows/**'
@@ -13,6 +20,7 @@ on:
 jobs:
   core-tests:
     runs-on: windows-latest
+    timeout-minutes: 180
     env:
       TRIPLET: x64-windows-static-release
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
@@ -31,17 +39,21 @@ jobs:
           restore-keys: |
             vcpkg-${{ runner.os }}-${{ env.TRIPLET }}-
 
-      - name: Configure (vcpkg installs the libraries on the first run - this is the slow step)
+      - name: Configure (vcpkg builds OpenCV and FFmpeg on the first run - this takes a long time)
         shell: pwsh
         run: |
+          $features = "hwenc"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.hwenc }}" -eq "false") { $features = "" }
+          Write-Host "vcpkg manifest features: '$features'"
           cmake -S windows -B build -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET="$env:TRIPLET" `
-            -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}/windows/triplets"
+            -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}/windows/triplets" `
+            -DVCPKG_MANIFEST_FEATURES="$features"
 
-      - name: Build
+      - name: Build flow + renderer tests
         shell: pwsh
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel --target flow_test renderer_test
 
       - name: Run flow-engine self-test
         shell: pwsh
@@ -57,10 +69,27 @@ jobs:
           }
           exit $LASTEXITCODE
 
-      - name: Upload test programs
+      - name: Build video I/O test (FFmpeg)
+        shell: pwsh
+        run: cmake --build build --config Release --parallel --target video_io_test
+
+      - name: Run video I/O tests (decode, encode, audio copy, rotation, timestamps)
+        shell: pwsh
+        run: ./build/Release/video_io_test.exe --assets windows/tests/assets --out video_io_test_out
+
+      - name: Collect test tools
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage/assets | Out-Null
+          Copy-Item build/Release/*.exe stage/ -ErrorAction SilentlyContinue
+          Copy-Item windows/tests/assets/* stage/assets/ -ErrorAction SilentlyContinue
+          Copy-Item windows/tests/run_all_tests.bat stage/ -ErrorAction SilentlyContinue
+          Copy-Item video_io_test_out stage/ci_video_io_test_out -Recurse -ErrorAction SilentlyContinue
+
+      - name: Upload test tools
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: OpenVectorBlur-test-tools
-          path: |
-            build/Release/flow_test.exe
-            build/Release/renderer_test.exe
+          path: stage

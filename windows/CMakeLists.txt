@@ -1,7 +1,7 @@
 # OpenVectorBlur - Windows port.
 #
-# STAGE 3 VERSION: optical-flow core, GPU blur renderer, and their test programs.
-# FFmpeg video I/O and the GUI are added in later stages (final file in stage 6).
+# STAGE 4 VERSION: optical-flow core, GPU blur renderer, FFmpeg video I/O and their test programs.
+# The GUI is added in stage 5 (final file in stage 6).
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenVectorBlurWindows VERSION 1.2.0 LANGUAGES C CXX)
@@ -31,6 +31,9 @@ endforeach()
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
+find_package(FFMPEG REQUIRED)   # vcpkg's FindFFMPEG wrapper: FFMPEG_INCLUDE_DIRS / _LIBRARY_DIRS / _LIBRARIES
+message(STATUS "FFmpeg include dirs: ${FFMPEG_INCLUDE_DIRS}")
+message(STATUS "FFmpeg libraries: ${FFMPEG_LIBRARIES}")
 
 # Flags shared by every target.
 add_library(ovb_options INTERFACE)
@@ -52,6 +55,21 @@ target_include_directories(ovb_render PUBLIC core)
 target_compile_definitions(ovb_render PUBLIC GLEW_STATIC)
 target_link_libraries(ovb_render PUBLIC ovb_options GLEW::GLEW OpenGL::GL)
 
+# ---- core: FFmpeg video input / output (software decode, H.264 encode, audio copy) -------
+add_library(ovb_video STATIC core/video_io.cpp)
+target_include_directories(ovb_video PUBLIC core)
+if(FFMPEG_INCLUDE_DIRS)
+    target_include_directories(ovb_video PUBLIC ${FFMPEG_INCLUDE_DIRS})
+endif()
+if(FFMPEG_LIBRARY_DIRS)
+    target_link_directories(ovb_video PUBLIC ${FFMPEG_LIBRARY_DIRS})
+endif()
+target_link_libraries(ovb_video PUBLIC ovb_options ${FFMPEG_LIBRARIES})
+if(WIN32)
+    # System libraries a static FFmpeg build needs (harmless if the wrapper already added them).
+    target_link_libraries(ovb_video PUBLIC bcrypt ws2_32 secur32 ole32 user32 advapi32 shlwapi)
+endif()
+
 # ---- test programs ----------------------------------------------------------------------
 add_executable(flow_test tests/flow_test.cpp)
 target_link_libraries(flow_test PRIVATE ovb_flow)
@@ -59,3 +77,6 @@ target_link_libraries(flow_test PRIVATE ovb_flow)
 add_executable(renderer_test tests/renderer_test.cpp tests/renderer_checks.cpp)
 target_include_directories(renderer_test PRIVATE tests)
 target_link_libraries(renderer_test PRIVATE ovb_render glfw)
+
+add_executable(video_io_test tests/video_io_test.cpp)
+target_link_libraries(video_io_test PRIVATE ovb_video)
