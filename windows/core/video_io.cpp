@@ -283,8 +283,17 @@ std::string colorDescription(AVColorSpace cs, AVColorRange range) {
 class RgbaConverter {
 public:
     bool convert(const AVFrame* f, int dstW, int dstH, uint8_t* dst, int dstStride, std::string* err) {
-        const AVPixelFormat sf = static_cast<AVPixelFormat>(f->format);
+        AVPixelFormat sf = static_cast<AVPixelFormat>(f->format);
         const bool full = isFullRange(f);
+        // The "yuvj*" pixel formats are deprecated (swscale warns about them): use the plain format;
+        // the full range is passed to swscale explicitly below.
+        if (const AVPixFmtDescriptor* jd = av_pix_fmt_desc_get(sf)) {
+            if (jd->name && std::strncmp(jd->name, "yuvj", 4) == 0) {
+                const std::string plain = std::string("yuv") + (jd->name + 4);   // "yuvj420p" -> "yuv420p"
+                const AVPixelFormat pf = av_get_pix_fmt(plain.c_str());
+                if (pf != AV_PIX_FMT_NONE) sf = pf;
+            }
+        }
         const ColorSpec cs = resolveColor(f->colorspace, f->color_primaries, f->color_trc, f->width, f->height);
         const int flags = (dstW != f->width || dstH != f->height) ? SWS_AREA : SWS_BILINEAR;
         const Key k = {sf, f->width, f->height, dstW, dstH, cs.swsCs, full, flags};
@@ -877,6 +886,25 @@ struct EncParams {
     ColorSpec cs;
 };
 
+// Audio codecs that are standard in MP4 files and play in common players. Others (Vorbis, PCM, WMA,
+// DTS, ...) are not copied: the Android muxer refused them too, and an MP4 whose audio most players
+// cannot play is worse than a clear "no audio" note.
+bool audioCodecFitsMp4(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_AAC:
+        case AV_CODEC_ID_MP3:
+        case AV_CODEC_ID_MP2:
+        case AV_CODEC_ID_AC3:
+        case AV_CODEC_ID_EAC3:
+        case AV_CODEC_ID_ALAC:
+        case AV_CODEC_ID_OPUS:
+        case AV_CODEC_ID_FLAC:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool isHardwareName(const std::string& n) {
     static const char* const kParts[] = {"nvenc", "amf", "qsv", "_mf", "vaapi", "videotoolbox"};
     for (const char* p : kParts)
@@ -1152,9 +1180,10 @@ public:
                                                            &vst_->codecpar->nb_coded_side_data,
                                                            AV_PKT_DATA_DISPLAYMATRIX, sizeof(int32_t) * 9, 0);
             if (sd) {
-                // av_display_rotation_set takes counter-clockwise degrees.
+                // av_display_rotation_set() takes CLOCKWISE degrees, whereas av_display_rotation_get()
+                // (and ffprobe) report counter-clockwise ones. vi.rotationDegrees is clockwise.
                 av_display_rotation_set(reinterpret_cast<int32_t*>(sd->data),
-                                        -static_cast<double>(vi.rotationDegrees));
+                                        static_cast<double>(vi.rotationDegrees));
             } else {
                 logf("warning: could not store the rotation (%d degrees) in the output", vi.rotationDegrees);
             }
@@ -1164,9 +1193,9 @@ public:
         const AVStream* sa = src.as();
         if (opt.copyAudio && sa) {
             const AVCodecID aid = sa->codecpar->codec_id;
-            if (avformat_query_codec(oc_->oformat, aid, FF_COMPLIANCE_NORMAL) == 0) {
+            if (!audioCodecFitsMp4(aid) || avformat_query_codec(oc_->oformat, aid, FF_COMPLIANCE_NORMAL) == 0) {
                 res.audioNote = std::string("The audio codec '") + avcodec_get_name(aid) +
-                                "' cannot be stored in an MP4 file, so the export has no audio";
+                                "' is not supported inside MP4 files by common players, so the export has no audio";
                 logf("warning: %s", res.audioNote.c_str());
             } else {
                 ast_ = avformat_new_stream(oc_.get(), nullptr);

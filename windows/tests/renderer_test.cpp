@@ -24,6 +24,7 @@ void onGlfwError(int code, const char* description) {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered: nothing is lost if the program crashes
     glfwSetErrorCallback(onGlfwError);
     if (!glfwInit()) {
         std::printf("RENDERER TEST SKIPPED: GLFW could not be initialised\n");

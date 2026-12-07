@@ -203,7 +203,7 @@ struct Clip {
     bool hasAudio;
     const char* audioCodec;
     int audioPackets;
-    bool mp4AudioUncertain;   // may or may not fit into an MP4 (Vorbis); either outcome is accepted
+    bool audioCopied;         // expected: is the audio copied into the MP4 (false: dropped with a note)
     bool vfr;                 // variable frame rate: the frame spacing must not be uniform
     bool colorRef;            // compare frame 0 with ref_f0.ppm (checks matrix / range handling)
 };
@@ -212,10 +212,10 @@ const Clip kClips[] = {
     {"plain_601.mp4", 45, 0, false, "", 0, false, false, true},
     {"tagged_709.mp4", 45, 0, false, "", 0, false, false, true},
     {"fullrange_709.mp4", 45, 0, false, "", 0, false, false, true},
-    {"audio_aac.mp4", 45, 0, true, "aac", 66, false, false, false},
-    {"rot90_audio.mp4", 45, 90, true, "aac", 66, false, false, false},
-    {"vfr_audio.mp4", 38, 0, true, "aac", 66, false, true, false},
-    {"mkv_vorbis.mkv", 45, 0, true, "vorbis", 67, true, false, false},
+    {"audio_aac.mp4", 45, 0, true, "aac", 66, true, false, false},
+    {"rot90_audio.mp4", 45, 90, true, "aac", 66, true, false, false},
+    {"vfr_audio.mp4", 38, 0, true, "aac", 66, true, true, false},
+    {"mkv_vorbis.mkv", 45, 0, true, "vorbis", 67, false, false, false},
     {"hevc.mp4", 45, 0, false, "", 0, false, false, false},
 };
 
@@ -395,8 +395,11 @@ void testExportRoundTrip(const std::string& in, const std::string& outDir, const
 
     // audio
     if (iv.hasAudio) {
-        check(res.audioCopied == ov.hasAudio, strf("result.audioCopied (%d) agrees with the file (%d)", res.audioCopied ? 1 : 0, ov.hasAudio ? 1 : 0));
-        if (ov.hasAudio) {
+        check(res.audioCopied == c.audioCopied,
+              strf("audio copied: %d (expected %d)", res.audioCopied ? 1 : 0, c.audioCopied ? 1 : 0));
+        check(res.audioCopied == ov.hasAudio,
+              strf("result.audioCopied (%d) agrees with the file (%d)", res.audioCopied ? 1 : 0, ov.hasAudio ? 1 : 0));
+        if (c.audioCopied && ov.hasAudio) {
             check(ov.audioCodec == iv.audioCodec, "audio codec unchanged: " + ov.audioCodec);
             check(ov.audioPackets == iv.audioPackets,
                   strf("audio packets %lld (input %lld): stream copy", static_cast<long long>(ov.audioPackets),
@@ -406,8 +409,9 @@ void testExportRoundTrip(const std::string& in, const std::string& outDir, const
             check(std::llabs(offIn - offOut) <= 50000,
                   strf("audio / video offset preserved (%lld us -> %lld us)", static_cast<long long>(offIn),
                        static_cast<long long>(offOut)));
-        } else {
-            check(c.mp4AudioUncertain && !res.audioNote.empty(), "audio was dropped with an explanation: " + res.audioNote);
+        }
+        if (!c.audioCopied) {
+            check(!ov.hasAudio && !res.audioNote.empty(), "audio dropped with an explanation: " + res.audioNote);
         }
     } else {
         check(!ov.hasAudio, "no audio invented");
@@ -585,6 +589,7 @@ int main(int argc, char** argv) {
         } else positional.push_back(a);
     }
 
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered: nothing is lost if the program crashes
     ovb::setVideoLogSink(logSink);
 
     if (!positional.empty()) return probeAndExport(positional[0], positional.size() > 1 ? positional[1] : std::string());

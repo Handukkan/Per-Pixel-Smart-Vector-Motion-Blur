@@ -370,6 +370,7 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered: nothing is lost if the program crashes
     std::vector<std::string> paths;
     std::string outDir;
     bool plain = false;
