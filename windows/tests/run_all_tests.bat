@@ -4,6 +4,16 @@ rem Put this file next to the .exe files; the "assets" folder must sit next to i
 cd /d "%~dp0"
 if exist test_results.txt del test_results.txt
 
+echo ===== OpenVectorBlur --version ===== >> test_results.txt
+OpenVectorBlur.exe --version >> test_results.txt 2>&1
+echo exit code: %ERRORLEVEL% >> test_results.txt
+echo. >> test_results.txt
+
+echo ===== worker_test ===== >> test_results.txt
+worker_test.exe >> test_results.txt 2>&1
+echo exit code: %ERRORLEVEL% >> test_results.txt
+echo. >> test_results.txt
+
 echo ===== flow_test ===== >> test_results.txt
 flow_test.exe >> test_results.txt 2>&1
 echo exit code: %ERRORLEVEL% >> test_results.txt

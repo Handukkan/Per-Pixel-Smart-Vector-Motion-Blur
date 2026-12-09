@@ -1,10 +1,12 @@
 # OpenVectorBlur - Windows port.
 #
-# STAGE 4 VERSION: optical-flow core, GPU blur renderer, FFmpeg video I/O and their test programs.
-# The GUI is added in stage 5 (final file in stage 6).
+# STAGE 5 VERSION: the core modules, their test programs and the OpenVectorBlur application (GUI).
+# The final, polished file arrives in stage 6.
 cmake_minimum_required(VERSION 3.20)
 
 project(OpenVectorBlurWindows VERSION 1.2.0 LANGUAGES C CXX)
+
+set(OVB_VERSION "1.2.0-win1")   # shown in the window title, the credits and the log file
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,6 +33,9 @@ endforeach()
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
+find_package(imgui CONFIG REQUIRED)
+find_package(tinyfiledialogs CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 find_package(FFMPEG REQUIRED)   # vcpkg's FindFFMPEG wrapper: FFMPEG_INCLUDE_DIRS / _LIBRARY_DIRS / _LIBRARIES
 message(STATUS "FFmpeg include dirs: ${FFMPEG_INCLUDE_DIRS}")
 message(STATUS "FFmpeg libraries: ${FFMPEG_LIBRARIES}")
@@ -80,3 +85,22 @@ target_link_libraries(renderer_test PRIVATE ovb_render glfw)
 
 add_executable(video_io_test tests/video_io_test.cpp)
 target_link_libraries(video_io_test PRIVATE ovb_video)
+
+add_executable(worker_test tests/worker_test.cpp)
+target_include_directories(worker_test PRIVATE gui)
+target_link_libraries(worker_test PRIVATE ovb_options Threads::Threads)
+
+# ---- the application -------------------------------------------------------------------
+# WIN32 = no console window; the entry point stays main() (see /ENTRY below). When started from
+# PowerShell / cmd the program prints to that console as well, and always writes OpenVectorBlur.log.
+add_executable(OpenVectorBlur WIN32 gui/main.cpp)
+target_include_directories(OpenVectorBlur PRIVATE gui)
+target_compile_definitions(OpenVectorBlur PRIVATE OVB_VERSION="${OVB_VERSION}")
+target_link_libraries(OpenVectorBlur PRIVATE ovb_flow ovb_render ovb_video imgui::imgui glfw
+                                             tinyfiledialogs::tinyfiledialogs Threads::Threads)
+if(MSVC)
+    target_link_options(OpenVectorBlur PRIVATE /ENTRY:mainCRTStartup)
+endif()
+if(WIN32)
+    target_link_libraries(OpenVectorBlur PRIVATE comdlg32 ole32 shell32 user32 gdi32)
+endif()

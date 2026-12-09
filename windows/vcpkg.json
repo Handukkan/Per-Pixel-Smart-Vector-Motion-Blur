@@ -7,14 +7,31 @@
     {
       "name": "opencv4",
       "default-features": false,
-      "features": [ "jpeg", "png" ]
+      "features": [
+        "jpeg",
+        "png"
+      ]
     },
     "glew",
     "glfw3",
     {
+      "name": "imgui",
+      "features": [
+        "glfw-binding",
+        "opengl3-binding"
+      ]
+    },
+    "tinyfiledialogs",
+    {
       "name": "ffmpeg",
       "default-features": false,
-      "features": [ "avcodec", "avformat", "swscale", "gpl", "x264" ]
+      "features": [
+        "avcodec",
+        "avformat",
+        "swscale",
+        "gpl",
+        "x264"
+      ]
     }
   ],
   "features": {
@@ -24,7 +41,11 @@
         {
           "name": "ffmpeg",
           "default-features": false,
-          "features": [ "nvcodec", "amf", "qsv" ]
+          "features": [
+            "nvcodec",
+            "amf",
+            "qsv"
+          ]
         }
       ]
     }
