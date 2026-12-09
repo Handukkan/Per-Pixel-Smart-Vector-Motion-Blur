@@ -1,8 +1,9 @@
-# INTERIM workflow (stages 2-4): compiles the core modules and runs the tests that need no GPU.
+# INTERIM workflow (stages 2-5): compiles the core modules and the application, and runs the tests that
+# need no GPU.
 # It is replaced by .github/workflows/windows.yml in stage 6.
 #
-# The test programs, the test clips and the videos written by the CI run are uploaded as the
-# artifact "OpenVectorBlur-test-tools", so they can be run on a PC with a real GPU.
+# The application, the test programs, the test clips and the videos written by the CI run are uploaded as
+# the artifact "OpenVectorBlur-test-tools", so they can be tried on a PC with a real GPU.
 name: Windows core tests (interim)
 
 on:
@@ -32,7 +33,8 @@ jobs:
         run: New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}\vcpkg-cache
           key: vcpkg-${{ runner.os }}-${{ env.TRIPLET }}-${{ hashFiles('windows/vcpkg.json', 'windows/triplets/**') }}
@@ -51,9 +53,20 @@ jobs:
             -DVCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}/windows/triplets" `
             -DVCPKG_MANIFEST_FEATURES="$features"
 
-      - name: Build flow + renderer tests
+      - name: Save vcpkg binary cache (also when a later step fails)
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Build flow, renderer and worker tests
         shell: pwsh
-        run: cmake --build build --config Release --parallel --target flow_test renderer_test
+        run: cmake --build build --config Release --parallel --target flow_test renderer_test worker_test
+
+      - name: Run worker (thread helper) tests
+        shell: pwsh
+        run: ./build/Release/worker_test.exe
 
       - name: Run flow-engine self-test
         shell: pwsh
@@ -76,6 +89,17 @@ jobs:
       - name: Run video I/O tests (decode, encode, audio copy, rotation, timestamps)
         shell: pwsh
         run: ./build/Release/video_io_test.exe --assets windows/tests/assets --out video_io_test_out
+
+      - name: Build the application (OpenVectorBlur.exe)
+        shell: pwsh
+        run: cmake --build build --config Release --parallel --target OpenVectorBlur
+
+      - name: Smoke test - the application starts (prints its version, opens no window)
+        shell: pwsh
+        run: |
+          $out = & ./build/Release/OpenVectorBlur.exe --version | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch "OpenVectorBlur") { throw "OpenVectorBlur.exe did not start correctly (exit code $LASTEXITCODE)" }
 
       - name: Collect test tools
         if: always()
