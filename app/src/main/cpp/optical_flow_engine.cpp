@@ -1012,19 +1012,32 @@ static void matchLargeMotion(const Mat& curr, const Mat& other, const Mat& oppos
         // of equally good positions (e.g. along a straight line).
         float bestScore = 1e30f;
         int cx = 0, cy = 0;
+        int lx = 0, ly = 0;   // position of the best score inside res
         for (int y = 0; y < res.rows; ++y) {
-            const float* r = res.ptr<float>(y);
+            float* r = res.ptr<float>(y);
             for (int x = 0; x < res.cols; ++x) {
                 const float dx = static_cast<float>(x + sx0 - half.x);
                 const float dy = static_cast<float>(y + sy0 - half.y);
                 const float score = r[x] / static_cast<float>(count) + 0.05f * std::sqrt(dx * dx + dy * dy);
+                r[x] = score;
                 if (score < bestScore) {
                     bestScore = score;
+                    lx = x;
+                    ly = y;
                     cx = 2 * (x + sx0 - half.x);
                     cy = 2 * (y + sy0 - half.y);
                 }
             }
         }
+
+        // Ambiguity test: if a clearly different position fits nearly as well
+        // (repeating or spinning shapes), a long vector would be a guess. Leave
+        // the blob to DIS instead.
+        Mat rest = res.clone();
+        rest(cv::Rect(lx - 8, ly - 8, 17, 17) & cv::Rect(0, 0, res.cols, res.rows)).setTo(1e30f);
+        double second = 0.0;
+        cv::minMaxLoc(rest, &second);
+        if (second < 1.5 * bestScore + 60.0) continue;
 
         // Refine at full resolution.
         double bestSad = -1.0;
