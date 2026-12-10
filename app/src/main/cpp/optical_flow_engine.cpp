@@ -87,6 +87,16 @@ static constexpr float kTextureThresh     = 16.0f;
 static bool gOverlay = false;   // guarded by flowMutex
 // Fine detail: small, fast, low-contrast texture (asphalt, grass, gravel).
 static bool gFine = false;      // guarded by flowMutex
+// Large motion: objects that jump farther than DIS can follow are re-found by
+// block matching.
+static bool gLargeMotion = false;   // guarded by flowMutex
+
+static constexpr int    kLmDiff       = 20;    // gray levels: "DIS did not explain this pixel"
+static constexpr int    kLmMinArea    = 64;    // smaller blobs are noise (full-res px)
+static constexpr int    kLmMaxBlobs   = 8;     // per direction, largest first (limits cost)
+static constexpr float  kLmSearchFrac = 0.6f;  // search radius, fraction of longer side
+static constexpr double kLmMinStd     = 8.0;   // flatter templates cannot be located
+static constexpr float  kLmMaxErr     = 14.0f; // max mean gray error to accept a match
 
 static inline float flowScaleNow() { return gFine ? 0.75f : kFlowScale; }
 static inline float relTolNow()    { return gFine ? 0.03f : kRelTol; }
@@ -902,6 +912,166 @@ static void pushPullFill(Mat& flow, Mat& valid, const Mat& region) {
 }
 
 // ---------------------------------------------------------------------------
+// Large motion (block matching)
+// ---------------------------------------------------------------------------
+
+// DIS is coarse-to-fine: an object that moves much farther than its own size
+// vanishes at the coarse levels and gets no usable vector. This finds the blobs
+// DIS failed to explain, searches for each one in the other frame, and writes
+// the vector where it clearly beats DIS.
+//   curr, other : the frame pair of this direction
+//   opposite    : the third frame, used to split "object" from "uncovered" blobs
+//   dis         : raw full-res DIS flow curr -> other
+//   alpha       : overlay alpha (may be empty); overlay pixels are left alone
+static void matchLargeMotion(const Mat& curr, const Mat& other, const Mat& opposite,
+                             const Mat& dis, const Mat& alpha, Mat& flow, Mat& valid) {
+    const int W = curr.cols;
+    const int H = curr.rows;
+    const cv::Mat k3 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+    const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+
+    // "bad" = changed between the frames AND the DIS vector does not explain it.
+    Mat warped, errOld, changed, bad, tmp;
+    cv::remap(other, warped, flowToMap(dis), cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::absdiff(curr, warped, errOld);
+    cv::absdiff(curr, other, changed);
+    cv::compare(errOld, kLmDiff, bad, cv::CMP_GT);
+    cv::compare(changed, kLmDiff, tmp, cv::CMP_GT);
+    cv::bitwise_and(bad, tmp, bad);
+    if (!alpha.empty()) {
+        cv::compare(alpha, static_cast<double>(kOverlayInvalidAlpha), tmp, cv::CMP_GT);
+        bad.setTo(0, tmp);
+    }
+    cv::morphologyEx(bad, bad, cv::MORPH_OPEN, k3);
+    if (cv::countNonZero(bad) < kLmMinArea) return;   // nothing to fix: cheap exit
+
+    Mat oppDiff, both, groups[2];
+    cv::absdiff(curr, opposite, oppDiff);
+    cv::compare(oppDiff, kLmDiff, both, cv::CMP_GT);
+    cv::bitwise_and(bad, both, groups[0]);
+    cv::bitwise_not(both, tmp);
+    cv::bitwise_and(bad, tmp, groups[1]);
+
+    struct Blob { int area, group, label; cv::Rect box; };
+    std::vector<Blob> blobs;
+    Mat labels[2];
+    for (int g = 0; g < 2; ++g) {
+        cv::dilate(groups[g], groups[g], k5);   // include the object's edges
+        Mat stats, centroids;
+        const int n = cv::connectedComponentsWithStats(groups[g], labels[g], stats, centroids, 8, CV_32S);
+        for (int i = 1; i < n; ++i) {
+            const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+            if (area < kLmMinArea) continue;
+            blobs.push_back({ area, g, i, cv::Rect(
+                stats.at<int>(i, cv::CC_STAT_LEFT),  stats.at<int>(i, cv::CC_STAT_TOP),
+                stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT)) });
+        }
+    }
+    std::sort(blobs.begin(), blobs.end(),
+              [](const Blob& a, const Blob& b) { return a.area > b.area; });
+    if (blobs.size() > static_cast<size_t>(kLmMaxBlobs)) blobs.resize(kLmMaxBlobs);
+
+    // Coarse search runs at half resolution.
+    Mat currH, otherH;
+    cv::resize(curr,  currH,  cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
+    cv::resize(other, otherH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
+    const int radius = static_cast<int>(kLmSearchFrac * static_cast<float>(std::max(W, H))) / 2;
+
+    for (const Blob& blob : blobs) {
+        const int x0 = std::max(0, blob.box.x - 4) & ~1;
+        const int y0 = std::max(0, blob.box.y - 4) & ~1;
+        const int x1 = std::min(W, blob.box.x + blob.box.width + 4);
+        const int y1 = std::min(H, blob.box.y + blob.box.height + 4);
+        const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
+
+        Mat mask;
+        cv::compare(labels[blob.group](roi), blob.label, mask, cv::CMP_EQ);
+        const Mat tpl = curr(roi);
+
+        cv::Scalar mean, stddev;
+        cv::meanStdDev(tpl, mean, stddev, mask);
+        if (stddev[0] < kLmMinStd) continue;
+
+        const cv::Rect half(x0 / 2, y0 / 2, roi.width / 2, roi.height / 2);
+        if (half.width < 4 || half.height < 4) continue;
+        Mat maskH;
+        cv::resize(mask, maskH, half.size(), 0, 0, cv::INTER_NEAREST);
+        const int count = cv::countNonZero(maskH);
+        if (count < 16) continue;
+
+        const int sx0 = std::max(0, half.x - radius);
+        const int sy0 = std::max(0, half.y - radius);
+        const int sx1 = std::min(otherH.cols, half.x + half.width + radius);
+        const int sy1 = std::min(otherH.rows, half.y + half.height + radius);
+
+        Mat res;
+        cv::matchTemplate(otherH(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0)), currH(half),
+                          res, cv::TM_SQDIFF, maskH);
+
+        // Lowest mean squared error; a tiny distance penalty picks the shortest
+        // of equally good positions (e.g. along a straight line).
+        float bestScore = 1e30f;
+        int cx = 0, cy = 0;
+        for (int y = 0; y < res.rows; ++y) {
+            const float* r = res.ptr<float>(y);
+            for (int x = 0; x < res.cols; ++x) {
+                const float dx = static_cast<float>(x + sx0 - half.x);
+                const float dy = static_cast<float>(y + sy0 - half.y);
+                const float score = r[x] / static_cast<float>(count) + 0.05f * std::sqrt(dx * dx + dy * dy);
+                if (score < bestScore) {
+                    bestScore = score;
+                    cx = 2 * (x + sx0 - half.x);
+                    cy = 2 * (y + sy0 - half.y);
+                }
+            }
+        }
+
+        // Refine at full resolution.
+        double bestSad = -1.0;
+        int bx = 0, by = 0;
+        for (int dy = cy - 2; dy <= cy + 2; ++dy) {
+            for (int dx = cx - 2; dx <= cx + 2; ++dx) {
+                if (x0 + dx < 0 || y0 + dy < 0 || x1 + dx > W || y1 + dy > H) continue;
+                const double sad = cv::norm(tpl, other(roi + cv::Point(dx, dy)), cv::NORM_L1, mask);
+                if (bestSad < 0.0 || sad < bestSad) { bestSad = sad; bx = dx; by = dy; }
+            }
+        }
+        if (bestSad < 0.0 || bx * bx + by * by < 64) continue;
+
+        // Per-pixel test: accept only where the match is good and beats DIS.
+        Mat inside, diff, newErr, oldErr, weight;
+        mask.convertTo(inside, CV_32F, 1.0 / 255.0);
+        cv::absdiff(tpl, other(roi + cv::Point(bx, by)), diff);
+        diff.convertTo(newErr, CV_32F);
+        errOld(roi).convertTo(oldErr, CV_32F);
+        cv::multiply(newErr, inside, newErr);
+        cv::multiply(oldErr, inside, oldErr);
+        cv::boxFilter(newErr, newErr, -1, cv::Size(5, 5));
+        cv::boxFilter(oldErr, oldErr, -1, cv::Size(5, 5));
+        cv::boxFilter(inside, weight, -1, cv::Size(5, 5));
+
+        for (int y = 0; y < roi.height; ++y) {
+            const uchar* m = mask.ptr<uchar>(y);
+            const float* en = newErr.ptr<float>(y);
+            const float* eo = oldErr.ptr<float>(y);
+            const float* w = weight.ptr<float>(y);
+            cv::Vec2f* f = flow.ptr<cv::Vec2f>(y0 + y) + x0;
+            uchar* v = valid.ptr<uchar>(y0 + y) + x0;
+            const float* a = alpha.empty() ? nullptr : alpha.ptr<float>(y0 + y) + x0;
+            for (int x = 0; x < roi.width; ++x) {
+                if (!m[x] || (a && a[x] > kOverlayInvalidAlpha)) continue;
+                const float e = en[x] / std::max(w[x], 1e-6f);
+                const float o = eo[x] / std::max(w[x], 1e-6f);
+                if (e < kLmMaxErr && e < 0.5f * o) {
+                    f[x] = cv::Vec2f(static_cast<float>(bx), static_cast<float>(by));
+                    v[x] = 255;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Edge-aware smoothing
 // ---------------------------------------------------------------------------
 
@@ -1078,12 +1248,15 @@ Java_com_openvectorblur_NativeFlow_initEngine(JNIEnv* env, jobject) {
 // it is fine to call at the start of every export / preview.
 extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_configure(JNIEnv* env, jobject,
-                                             jboolean overlayTracking, jboolean fineDetail) {
+                                             jboolean overlayTracking, jboolean fineDetail,
+                                             jboolean largeMotion) {
     try {
         std::lock_guard<std::mutex> lock(flowMutex);
         const bool o = (overlayTracking == JNI_TRUE);
         const bool f = (fineDetail == JNI_TRUE);
-        if (o == gOverlay && f == gFine) return;
+        const bool l = (largeMotion == JNI_TRUE);
+        if (o == gOverlay && f == gFine && l == gLargeMotion) return;
+        gLargeMotion = l;
         gOverlay = o;
         gFine = f;
         if (disFlow) applyDisSettings();   // otherwise initEngine will do it
@@ -1235,6 +1408,14 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
                 pFwd  = estimatePlaneMotion(fwdOk,  fwdValid,  texOk);
                 pBack = estimatePlaneMotion(backOk, backValid, texOk);
             }
+        }
+
+        // 1b) Large jumps DIS lost. Done after the camera fit (so it cannot bias
+        //     it) and before the fills (so they do not guess over these pixels).
+        //     Matched vectors are not subject to kMaxMagFrac.
+        if (gLargeMotion) {
+            matchLargeMotion(currGray, nextGray, prevGray, flowFwd,  alphaEff, fwdOk,  fwdValid);
+            matchLargeMotion(currGray, prevGray, nextGray, flowBack, alphaEff, backOk, backValid);
         }
 
         // 2) Borrow from the other direction where only one passed.
