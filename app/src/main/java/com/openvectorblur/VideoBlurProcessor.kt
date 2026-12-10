@@ -92,6 +92,9 @@ object VideoBlurProcessor {
     /** Finer, slower optical flow for small fast detail (asphalt, grass, gravel). */
     @Volatile var fineDetail = true
 
+    /** Block-match objects that move too far per frame for the optical flow. Slower. */
+    @Volatile var largeMotion = false
+
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
             synchronized(this) {
@@ -103,8 +106,8 @@ object VideoBlurProcessor {
                 }
             }
         }
-        NativeFlow.configure(overlayTracking, fineDetail)
-        log.d("Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail")
+        NativeFlow.configure(overlayTracking, fineDetail, largeMotion)
+        log.d("Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail largeMotion=$largeMotion")
     }
 
     /**
