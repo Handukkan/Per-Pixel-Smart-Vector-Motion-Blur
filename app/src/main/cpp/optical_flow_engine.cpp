@@ -90,6 +90,52 @@ static bool gFine = false;      // guarded by flowMutex
 // Large motion: objects that jump farther than DIS can follow are re-found by
 // block matching.
 static bool gLargeMotion = false;   // guarded by flowMutex
+// Fast-motion recovery: very fast motion (camera moving forward / zooming over
+// tiled ground, fast pans) pushes pixels out of the frame. Their flow cannot be
+// verified, so it used to be thrown away. See recoverOffFrame().
+static bool gFast = false;          // guarded by flowMutex
+
+// FAST-MOTION RECOVERY ---------------------------------------------------------
+// Unverifiable vectors (landing point outside the frame) are kept as candidates
+// up to this fraction of the longer side.
+static constexpr float kOffMaxMagFrac    = 0.75f;
+// Recovery only runs when enough unverifiable pixels are FAST: at least kOffMinPixelFrac of
+// all pixels with a raw vector of at least kOffMinMagFrac of the longer side (2% = 26 px
+// at 1280). Slower footage never pays for it and behaves exactly as before.
+static constexpr float kOffMinPixelFrac  = 0.002f;
+static constexpr float kOffMinMagFrac    = 0.02f;
+// The plane model fitted over verified + candidate vectors must explain at least
+// this fraction of its samples, or it is not trusted.
+static constexpr float kOffMinInlierFrac = 0.40f;
+// ...and this fraction before it may fill a pixel that has no measured
+// opposite-direction vector to cross-check against.
+static constexpr float kOffTrustedInlierFrac = 0.60f;
+// Plausibility test against the measured opposite-direction vector (verified,
+// because the pixel's source is inside the frame): a forward vector must point
+// roughly opposite to the backward one, and may differ in length because motion
+// accelerates under perspective (near ground: |fwd| / |bwd| = (Z+dz)/(Z-dz)).
+static constexpr float kOffLooseCos     = 0.50f;
+static constexpr float kOffLooseRatioLo = 0.40f;
+static constexpr float kOffLooseRatioHi = 8.00f;
+static constexpr float kOffTightCos     = 0.90f;
+static constexpr float kOffTightRatioLo = 0.60f;
+static constexpr float kOffTightRatioHi = 3.00f;
+// Opposite vectors shorter than this carry no direction information.
+static constexpr float kOffMinOppPx     = 2.0f;
+// A pixel with no evidence either way may take the plane model's vector if it lies
+// within this distance (fraction of the longer side) of a verified pixel that the
+// model explains.
+static constexpr float kOffZoneRadiusFrac = 0.15f;
+// Photometric arbitration: a verified vector that is much SLOWER than the plane
+// predicts (typically DIS giving up on repetitive texture and returning ~0 in both
+// directions, which passes the forward-backward check) is replaced by the plane
+// prediction if the image refutes it: the 7x7 mean absolute difference between the
+// frame and the other frame sampled at the vector exceeds kOffRefuteResid, while
+// a static overlay or sky (really unchanged) stays near 0.
+static constexpr float kOffRefuteResid   = 14.0f;   // gray levels
+static constexpr float kOffSlowFrac      = 0.5f;    // |v| < this * |plane prediction| ...
+static constexpr float kOffSlowMinPredPx = 8.0f;    // ... and the prediction is at least this long
+static constexpr float kOffPredBetter    = 0.75f;   // in-frame prediction must leave < this * the vector's residual
 
 static constexpr int    kLmDiff       = 20;    // gray levels: "DIS did not explain this pixel"
 static constexpr int    kLmMinArea    = 64;    // smaller blobs are noise (full-res px)
@@ -231,14 +277,20 @@ static inline bool sampleFlowBilinear(const Mat& m, float x, float y, float& rx,
 // If |f(p) + r| is too large the vector is unreliable.
 //   out   : the flow, with unreliable vectors zeroed
 //   valid : 255 where the vector passed, 0 where it was rejected
+//   offFrame (optional) : 255 where the vector could NOT BE CHECKED because it
+//           lands outside the frame (and is no longer than offMaxMag2). These are
+//           not known to be wrong, only unverifiable: for fast forward / zoom
+//           motion that is exactly the near ground rushing out of the picture.
 // Rows are processed in parallel.
 static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
-                              float maxMag2, Mat& out, Mat& valid) {
+                              float maxMag2, Mat& out, Mat& valid,
+                              Mat* offFrame = nullptr, float offMaxMag2 = 0.0f) {
     CV_Assert(flow.type() == CV_32FC2 && check.type() == CV_32FC2);
     CV_Assert(flow.size() == check.size());
 
     out = Mat::zeros(flow.size(), CV_32FC2);
     valid = Mat::zeros(flow.size(), CV_8UC1);
+    if (offFrame) *offFrame = Mat::zeros(flow.size(), CV_8UC1);
 
     const int w = flow.cols;
     const int h = flow.rows;
@@ -250,6 +302,7 @@ static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
             const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
             cv::Vec2f* o = out.ptr<cv::Vec2f>(y);
             uchar* v = valid.ptr<uchar>(y);
+            uchar* off = offFrame ? offFrame->ptr<uchar>(y) : nullptr;
 
             for (int x = 0; x < w; ++x) {
                 const float fx = f[x][0];
@@ -258,13 +311,17 @@ static void consistencyFilter(const Mat& flow, const Mat& check, float thresh,
                 if (!std::isfinite(fx) || !std::isfinite(fy)) continue;
 
                 const float f2 = fx * fx + fy * fy;
-                if (f2 > maxMag2) continue;
+                const bool tooLong = f2 > maxMag2;
 
                 float rx, ry;
                 if (!sampleFlowBilinear(check, static_cast<float>(x) + fx,
                                                static_cast<float>(y) + fy, rx, ry)) {
-                    continue;   // points outside the frame
+                    // Points outside the frame: cannot be checked. Remember it
+                    // (fast-motion recovery decides later), but never accept it here.
+                    if (off && f2 <= offMaxMag2) off[x] = 255;
+                    continue;
                 }
+                if (tooLong) continue;
 
                 const float ex = fx + rx;
                 const float ey = fy + ry;
@@ -311,16 +368,21 @@ static void crossFill(Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid) {
 // Gives every rejected pixel within maxDist of a valid one that valid pixel's
 // vector (nearest neighbour, via a distance transform with labels) and marks it
 // valid. Pixels farther away are left rejected for the global fallback.
-static void fillRejectedNearest(Mat& flow, Mat& valid, float maxDist) {
+//
+// `sources` (optional): only these pixels may donate their vector (default: every
+// valid pixel). Fast-motion recovery uses it to keep plane-model vectors from
+// leaking into neighbouring pixels that belong to something else (a static HUD).
+static void fillRejectedNearest(Mat& flow, Mat& valid, float maxDist, const Mat* sources = nullptr) {
     if (maxDist <= 0.0f) return;
 
+    const Mat& src = sources ? *sources : valid;
     const int nValid = cv::countNonZero(valid);
-    if (nValid == 0 || nValid == static_cast<int>(valid.total())) return;
+    if (nValid == static_cast<int>(valid.total()) || cv::countNonZero(src) == 0) return;
 
     // distanceTransform measures distance to the nearest ZERO pixel,
-    // so zero = valid, 255 = rejected.
+    // so zero = donor, 255 = anything else.
     Mat rejected;
-    cv::compare(valid, 0, rejected, cv::CMP_EQ);
+    cv::compare(src, 0, rejected, cv::CMP_EQ);
 
     Mat dist, labels;
     cv::distanceTransform(rejected, dist, labels, cv::DIST_L2, cv::DIST_MASK_5,
@@ -334,7 +396,7 @@ static void fillRejectedNearest(Mat& flow, Mat& valid, float maxDist) {
     std::vector<cv::Vec2f> table(static_cast<size_t>(maxLabel) + 1, cv::Vec2f(0.0f, 0.0f));
     for (int y = 0; y < flow.rows; ++y) {
         const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
-        const uchar* v = valid.ptr<uchar>(y);
+        const uchar* v = src.ptr<uchar>(y);
         const int* l = labels.ptr<int>(y);
         for (int x = 0; x < flow.cols; ++x) {
             if (v[x] && l[x] >= 0 && l[x] <= maxLabel) table[l[x]] = f[x];
@@ -692,6 +754,342 @@ static void fillRejectedWithPlane(const PlaneMotion& pm, Mat& flow, Mat& valid) 
             if (!planePredict(pm.H, static_cast<float>(x), static_cast<float>(y), px, py)) continue;
             f[x] = cv::Vec2f(static_cast<float>(px), static_cast<float>(py));
             v[x] = 255;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast-motion recovery
+// ---------------------------------------------------------------------------
+//
+// Very fast motion (camera moving forward or zooming over tiled ground, hard
+// pans) breaks the flow pipeline in two ways:
+//
+//  a) The pixels that move the most are exactly those that LEAVE the frame (the
+//     near ground at the bottom of the picture). The forward-backward check
+//     cannot be evaluated outside the frame, so consistencyFilter() rejected
+//     them, however good their flow was.
+//  b) Beyond roughly 80 px per frame the optical flow itself starts to fail on
+//     repetitive texture, and the check rejects those vectors too.
+//
+// The fallbacks then guessed: the mirrored opposite vector is too short under
+// perspective, the nearest-vector fill copies a slower pixel, and the camera/plane
+// model was fitted only to the slow, verified far field and could not extrapolate
+// to the fast near field. Result: no blur, or a wrong blob, on the fastest pixels.
+//
+// What is done instead (per direction D, with O the opposite direction):
+//   1. Vectors that land outside the frame are kept as unverified CANDIDATES.
+//   2. A plane (homography) model is fitted for D over verified vectors AND
+//      candidates together (RANSAC), so the near field takes part in the fit.
+//      The same is done for O.
+//   3. For every pixel still rejected in D we ask whether it lies on that plane.
+//      The evidence is the measured vector of O at the same pixel: O is verified
+//      there (its source pixel is inside the frame) and, if it agrees with O's own
+//      plane model, the pixel is on the plane and D's model prediction is trusted.
+//      That also tells us what to do with the raw vector: keep it if it agrees with
+//      the model, otherwise use the model's prediction.
+//   4. Pixels without such evidence are left alone for the older fills (nearest
+//      vector, mirrored vector, camera model), so a surface the plane model does
+//      not describe (a tree, a moving object) is not painted with ground motion.
+
+static inline bool oppositeAgrees(const cv::Vec2f& v, const cv::Vec2f& opp,
+                                  float cosMin, float ratioLo, float ratioHi) {
+    const float om = std::sqrt(opp[0] * opp[0] + opp[1] * opp[1]);
+    const float vm = std::sqrt(v[0] * v[0] + v[1] * v[1]);
+    if (!(om >= kOffMinOppPx) || !(vm > 1e-3f)) return false;
+    const float c = -(v[0] * opp[0] + v[1] * opp[1]) / (vm * om);
+    const float r = vm / om;
+    return c >= cosMin && r >= ratioLo && r <= ratioHi;
+}
+
+// Does the plane model explain vector (vx, vy) at (x, y)? (tolerance widened by `slack`)
+static inline bool planeExplains(const PlaneMotion& pm, float x, float y, float vx, float vy, double slack) {
+    double px, py;
+    if (!planePredict(pm.H, x, y, px, py)) return false;
+    const double ex = static_cast<double>(vx) - px;
+    const double ey = static_cast<double>(vy) - py;
+    const double tol = slack * (kInlierTolPx + kInlierTolRel * std::sqrt(px * px + py * py));
+    return ex * ex + ey * ey <= tol * tol;
+}
+
+// Number of unverifiable pixels (not valid, landing outside the frame) whose raw
+// vector is at least minMag long.
+static int countFastOffFrameCandidates(const Mat& rawFlow, const Mat& offMask, const Mat& valid, float minMag) {
+    const float minMag2 = minMag * minMag;
+    int n = 0;
+    for (int y = 0; y < rawFlow.rows; ++y) {
+        const cv::Vec2f* f = rawFlow.ptr<cv::Vec2f>(y);
+        const uchar* o = offMask.ptr<uchar>(y);
+        const uchar* v = valid.ptr<uchar>(y);
+        for (int x = 0; x < rawFlow.cols; ++x) {
+            if (o[x] && !v[x] && f[x][0] * f[x][0] + f[x][1] * f[x][1] >= minMag2) ++n;
+        }
+    }
+    return n;
+}
+
+// Fits the plane model for one direction over its verified vectors plus its
+// unverified (off-frame) candidates. Returns pm.ok == false if no model explains
+// enough of the samples. The caller decides whether recovery is worth running at
+// all; when it is, BOTH directions are fitted, because the model of the direction
+// with few off-frame pixels (the slow, contracting one) is what vouches for the
+// pixels of the other.
+static PlaneMotion fitFastPlane(const Mat& rawFlow, const Mat& offMask, const Mat& texOk,
+                                const Mat& flow, const Mat& valid) {
+    PlaneMotion pm;
+    CV_Assert(rawFlow.type() == CV_32FC2 && flow.type() == CV_32FC2);
+    CV_Assert(rawFlow.size() == flow.size() && offMask.size() == flow.size());
+
+    Mat cand;
+    cv::compare(valid, 0, cand, cv::CMP_EQ);
+    cv::bitwise_and(cand, offMask, cand);
+
+    Mat comb = flow.clone();
+    Mat combValid = valid.clone();
+    rawFlow.copyTo(comb, cand);
+    combValid.setTo(255, cand);
+    pm = estimatePlaneMotion(comb, combValid, texOk);
+    if (pm.ok && pm.inlierFrac < kOffMinInlierFrac) pm.ok = false;
+    return pm;
+}
+
+// Context maps (distances to nearby structure) do not need pixel precision, so they
+// are computed on a grid sampled every kCtxStep pixels and expanded back.
+static constexpr int kCtxStep = 4;
+
+// distanceTransform to the nearest zero pixel of `src` (255 = not a source); returns
+// 1e9 everywhere if there is no source at all.
+static Mat distanceToZero(const Mat& src) {
+    Mat dst;
+    if (cv::countNonZero(src) == static_cast<int>(src.total())) dst = Mat(src.size(), CV_32F, cv::Scalar(1e9f));
+    else cv::distanceTransform(src, dst, cv::DIST_L2, cv::DIST_MASK_5);
+    return dst;
+}
+
+// Expands a coarse (kCtxStep-sampled) distance map to full size, in full-resolution pixels.
+static Mat expandDistance(const Mat& coarse, cv::Size full) {
+    Mat big;
+    cv::resize(coarse, big, full, 0, 0, cv::INTER_LINEAR);
+    big *= static_cast<float>(kCtxStep);
+    return big;
+}
+
+// 255 where a pixel lies within `radius` of a verified pixel that the plane model
+// explains (that is, near measurements which confirm the model).
+static Mat planeSupportZone(const PlaneMotion& pm, const Mat& flow, const Mat& valid, float radius) {
+    Mat zone = Mat::zeros(flow.size(), CV_8UC1);
+    if (!pm.ok) return zone;
+
+    const int sw = (flow.cols + kCtxStep - 1) / kCtxStep, sh = (flow.rows + kCtxStep - 1) / kCtxStep;
+    Mat notSupported(sh, sw, CV_8UC1, cv::Scalar(255));   // zero = supported
+    int nSupported = 0;
+    for (int sy = 0; sy < sh; ++sy) {
+        const int y = std::min(sy * kCtxStep + kCtxStep / 2, flow.rows - 1);
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        const uchar* v = valid.ptr<uchar>(y);
+        uchar* n = notSupported.ptr<uchar>(sy);
+        for (int sx = 0; sx < sw; ++sx) {
+            const int x = std::min(sx * kCtxStep + kCtxStep / 2, flow.cols - 1);
+            if (v[x] && planeExplains(pm, static_cast<float>(x), static_cast<float>(y), f[x][0], f[x][1], 1.5)) {
+                n[sx] = 0;
+                ++nSupported;
+            }
+        }
+    }
+    if (nSupported == 0) return zone;
+
+    const Mat dist = expandDistance(distanceToZero(notSupported), flow.size());
+    cv::compare(dist, static_cast<double>(radius), zone, cv::CMP_LE);
+    return zone;
+}
+
+static Mat flowResidual(const Mat& cur, const Mat& other, const Mat& flow);   // defined below
+
+// 7x7 mean absolute difference between the two frames at the SAME position: ~0
+// where the picture did not change (static HUD, held item, sky), large on textured
+// content that moved.
+static Mat staticResidual(const Mat& cur, const Mat& other) {
+    Mat d8, d32, res;
+    cv::absdiff(cur, other, d8);
+    d8.convertTo(d32, CV_32F);
+    cv::boxFilter(d32, res, -1, cv::Size(7, 7));
+    return res;
+}
+
+// Context for deciding whether a pixel may take the plane's vector: distance (px) to
+// the nearest TEXTURED structure that
+//   dIn : moves like the plane (a verified vector the model explains), versus
+//   dOut: contradicts it, either because the picture there is unchanged between the
+//         frames (static: judged from the images alone, not from what DIS said, which
+//         is unreliable exactly around fast motion), or because a verified vector the
+//         model does not explain is confirmed by the images (an independent mover).
+// `resV` is flowResidual() of `flow`, `resZero` is staticResidual().
+static void texturedStructureDistances(const PlaneMotion& pm, const Mat& flow, const Mat& valid,
+                                       const Mat& texOk, const Mat& resV, const Mat& resZero,
+                                       Mat& dIn, Mat& dOut) {
+    const int sw = (flow.cols + kCtxStep - 1) / kCtxStep, sh = (flow.rows + kCtxStep - 1) / kCtxStep;
+    Mat notIn(sh, sw, CV_8UC1, cv::Scalar(255));
+    Mat notOut(sh, sw, CV_8UC1, cv::Scalar(255));
+    for (int sy = 0; sy < sh; ++sy) {
+        const int y = std::min(sy * kCtxStep + kCtxStep / 2, flow.rows - 1);
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        const uchar* v = valid.ptr<uchar>(y);
+        const uchar* t = texOk.ptr<uchar>(y);
+        const float* rv = resV.ptr<float>(y);
+        const float* rz = resZero.ptr<float>(y);
+        uchar* ni = notIn.ptr<uchar>(sy);
+        uchar* no = notOut.ptr<uchar>(sy);
+        for (int sx = 0; sx < sw; ++sx) {
+            const int x = std::min(sx * kCtxStep + kCtxStep / 2, flow.cols - 1);
+            if (!t[x]) continue;
+            if (rz[x] <= kOffRefuteResid) { no[sx] = 0; continue; }         // textured and unchanged: static
+            if (!v[x]) continue;
+            if (planeExplains(pm, static_cast<float>(x), static_cast<float>(y), f[x][0], f[x][1], 1.5)) ni[sx] = 0;
+            else if (rv[x] <= kOffRefuteResid) no[sx] = 0;                  // independent mover
+        }
+    }
+    dIn = expandDistance(distanceToZero(notIn), flow.size());
+    dOut = expandDistance(distanceToZero(notOut), flow.size());
+}
+
+// rawFlow / offMask : raw flow of this direction and its unverifiable pixels
+// oppFlow / oppValid: VERIFIED vectors of the opposite direction (a snapshot taken
+//                     before that direction was itself recovered)
+// pm / pmOpp        : plane models of this and of the opposite direction
+// flow / valid      : this direction's verified vectors; accepted pixels are added
+static void recoverFastMotion(const Mat& rawFlow, const Mat& offMask, const Mat& texOk,
+                              const Mat& cur, const Mat& other,
+                              const Mat& oppFlow, const Mat& oppValid,
+                              const PlaneMotion& pm, const PlaneMotion& pmOpp,
+                              float maxLen, Mat& flow, Mat& valid, Mat& touched, int* accepted) {
+    if (accepted) *accepted = 0;
+    if (!pm.ok) return;
+
+    // Where nothing contradicts the plane and verified plane pixels are close by.
+    // (Built from the vectors as they are now, before this pass adds any.)
+    const float zoneRadius = kOffZoneRadiusFrac * static_cast<float>(std::max(flow.cols, flow.rows));
+    const Mat zone = planeSupportZone(pm, flow, valid, zoneRadius);
+    // ...but only where the nearest textured structure agrees with the plane: a flat static
+    // panel (HUD, held item) is bounded by static edges that contradict it.
+    Mat dIn, dOut;
+    texturedStructureDistances(pm, flow, valid, texOk, flowResidual(cur, other, flow), staticResidual(cur, other), dIn, dOut);
+
+    const double maxLen2 = static_cast<double>(maxLen) * static_cast<double>(maxLen);
+    int nAcc = 0;
+
+    for (int y = 0; y < flow.rows; ++y) {
+        const uchar* off = offMask.ptr<uchar>(y);
+        const uchar* zn = zone.ptr<uchar>(y);
+        const float* di = dIn.ptr<float>(y);
+        const float* dout = dOut.ptr<float>(y);
+        const cv::Vec2f* raw = rawFlow.ptr<cv::Vec2f>(y);
+        const cv::Vec2f* opp = oppFlow.ptr<cv::Vec2f>(y);
+        const uchar* ov = oppValid.ptr<uchar>(y);
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        uchar* v = valid.ptr<uchar>(y);
+
+        for (int x = 0; x < flow.cols; ++x) {
+            if (v[x]) continue;
+
+            const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+            const bool haveOpp = ov[x] != 0;
+            const bool isCand = off[x] != 0;
+
+            double px = 0.0, py = 0.0;
+            if (!planePredict(pm.H, fx, fy, px, py) || px * px + py * py > maxLen2) continue;
+            const cv::Vec2f pred(static_cast<float>(px), static_cast<float>(py));
+
+            // Is this pixel on the plane? Strong evidence: the measured opposite vector
+            // agrees with the opposite plane model, and the prediction agrees with it.
+            const bool onPlane = haveOpp && pmOpp.ok &&
+                planeExplains(pmOpp, fx, fy, opp[x][0], opp[x][1], 1.5) &&
+                oppositeAgrees(pred, opp[x], kOffLooseCos, kOffLooseRatioLo, kOffLooseRatioHi);
+
+            bool take = false;
+            cv::Vec2f out(0.0f, 0.0f);
+
+            if (onPlane) {
+                // keep the raw vector if the model explains it (it may carry finer detail), else the model's
+                if (isCand && planeExplains(pm, fx, fy, raw[x][0], raw[x][1], 1.0)) out = raw[x];
+                else out = pred;
+                take = true;
+            } else if (haveOpp) {
+                // The opposite direction measured something here that the plane does not explain
+                // (or that disagrees with the prediction). Only an unverifiable raw vector that
+                // the opposite measurement vouches for may be kept; otherwise leave it alone.
+                if (isCand) {
+                    const cv::Vec2f r = raw[x];
+                    if (planeExplains(pm, fx, fy, r[0], r[1], 1.0) &&
+                        oppositeAgrees(r, opp[x], kOffLooseCos, kOffLooseRatioLo, kOffLooseRatioHi)) {
+                        out = r; take = true;
+                    } else if (oppositeAgrees(r, opp[x], kOffTightCos, kOffTightRatioLo, kOffTightRatioHi)) {
+                        out = r; take = true;
+                    }
+                }
+            } else if (pm.inlierFrac >= kOffTrustedInlierFrac && (isCand || (zn[x] && di[x] < dout[x]))) {
+                // No measurement on either side, but a model that explains most of the picture,
+                // and either an unverifiable raw vector or verified plane pixels close by.
+                out = (isCand && planeExplains(pm, fx, fy, raw[x][0], raw[x][1], 1.0)) ? raw[x] : pred;
+                take = true;
+            }
+
+            if (take) {
+                f[x] = out;
+                v[x] = 255;
+                touched.at<uchar>(y, x) = 255;
+                ++nAcc;
+            }
+        }
+    }
+    if (accepted) *accepted = nAcc;
+}
+
+// Perspective-aware cross-fill. crossFill() mirrors the measured vector of one
+// direction into the other, which is only right for constant image-space velocity.
+// Under fast forward motion the near ground ACCELERATES: |fwd| / |bwd| =
+// (Z + dz) / (Z - dz), up to 2x and more at the bottom of the frame. So the mirrored
+// vector is scaled by the ratio of the two plane models' predictions at that pixel
+// (the models only supply the ratio; direction and size come from the measurement).
+// Used for pixels where the measurement itself lies on its plane model; everything
+// else is mirrored unscaled, exactly as before.
+static void crossFillScaled(Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid,
+                            const PlaneMotion& pmF, const PlaneMotion& pmB) {
+    CV_Assert(fwd.size() == back.size());
+    const bool models = pmF.ok && pmB.ok;
+    constexpr float kMinRatio = 0.25f, kMaxRatio = 4.0f;
+
+    for (int y = 0; y < fwd.rows; ++y) {
+        cv::Vec2f* f = fwd.ptr<cv::Vec2f>(y);
+        cv::Vec2f* b = back.ptr<cv::Vec2f>(y);
+        uchar* fv = fwdValid.ptr<uchar>(y);
+        uchar* bv = backValid.ptr<uchar>(y);
+
+        for (int x = 0; x < fwd.cols; ++x) {
+            const bool fOk = fv[x] != 0;
+            const bool bOk = bv[x] != 0;
+            if (fOk == bOk) continue;
+
+            // src = the direction we have, dst = the one we fill
+            const cv::Vec2f src = fOk ? f[x] : b[x];
+            const PlaneMotion& pmSrc = fOk ? pmF : pmB;
+            const PlaneMotion& pmDst = fOk ? pmB : pmF;
+            float scale = 1.0f;
+
+            if (models) {
+                const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+                double sx, sy, dx, dy;
+                if (planeExplains(pmSrc, fx, fy, src[0], src[1], 1.5) &&
+                    planePredict(pmSrc.H, fx, fy, sx, sy) && planePredict(pmDst.H, fx, fy, dx, dy)) {
+                    const double sm = std::sqrt(sx * sx + sy * sy);
+                    const double dm = std::sqrt(dx * dx + dy * dy);
+                    if (sm > 1.0 && dm > 1e-3)
+                        scale = std::clamp(static_cast<float>(dm / sm), kMinRatio, kMaxRatio);
+                }
+            }
+
+            const cv::Vec2f m(-src[0] * scale, -src[1] * scale);
+            if (fOk) { b[x] = m; bv[x] = 255; }
+            else     { f[x] = m; fv[x] = 255; }
         }
     }
 }
@@ -1246,6 +1644,115 @@ static void smoothValidVectors(const Mat& in, const Mat& valid, const Mat& guide
 
 // If you already have initEngine elsewhere, delete this one and make
 // `disFlow` an `extern` declaration instead of defining it above.
+// ---------------------------------------------------------------------------
+// Fast-motion recovery, part 2: photometric arbitration
+// ---------------------------------------------------------------------------
+
+// Mean absolute difference (7x7) between `cur` and `other` sampled at x + flow(x).
+// Pixels whose sample falls outside the frame get 0 ("unknown, do not refute").
+static Mat flowResidual(const Mat& cur, const Mat& other, const Mat& flow) {
+    Mat map = flowToMap(flow);
+    Mat warped;
+    cv::remap(other, warped, map, cv::noArray(), cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
+
+    Mat diff8, diff32, res;
+    cv::absdiff(cur, warped, diff8);
+    diff8.convertTo(diff32, CV_32F);
+    cv::boxFilter(diff32, res, -1, cv::Size(7, 7));
+
+    const float maxX = static_cast<float>(flow.cols - 1);
+    const float maxY = static_cast<float>(flow.rows - 1);
+    for (int y = 0; y < res.rows; ++y) {
+        const cv::Vec2f* m = map.ptr<cv::Vec2f>(y);
+        float* r = res.ptr<float>(y);
+        for (int x = 0; x < res.cols; ++x) {
+            if (!(m[x][0] >= 0.0f && m[x][0] <= maxX && m[x][1] >= 0.0f && m[x][1] <= maxY)) r[x] = 0.0f;
+        }
+    }
+    return res;
+}
+
+// Replaces verified vectors that are much slower than the plane model predicts,
+// where verified plane pixels are close by, in two cases:
+//  1. TEXTURED pixels the images refute. If the plane prediction lands inside the
+//     frame it must also explain the images clearly better; if it lands outside the
+//     frame it cannot be checked and the refuted vector is simply not believed.
+//  2. FLAT pixels (no texture). The measured vector carries no information there (a
+//     zero vector in a flat patch passes every check), yet the patch is swept by the
+//     smear of the textured edges around it, so the plane decides, but only if the
+//     nearest textured structure agrees with the plane. A flat static panel (HUD,
+//     held item) is bounded by static edges that contradict it and stays untouched.
+static void arbitrateWithPlane(const PlaneMotion& pm, const Mat& cur, const Mat& other, const Mat& texOk,
+                               float maxLen, Mat& flow, Mat& valid, Mat& touched, int* changed) {
+    if (changed) *changed = 0;
+    if (!pm.ok) return;
+
+    const float radius = kOffZoneRadiusFrac * static_cast<float>(std::max(flow.cols, flow.rows));
+
+    // The plane's own prediction field (where it is usable).
+    Mat predField(flow.size(), CV_32FC2, cv::Scalar(0, 0));
+    const double maxLen2 = static_cast<double>(maxLen) * static_cast<double>(maxLen);
+    for (int y = 0; y < flow.rows; ++y) {
+        cv::Vec2f* pf = predField.ptr<cv::Vec2f>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            double px, py;
+            if (planePredict(pm.H, static_cast<float>(x), static_cast<float>(y), px, py) &&
+                px * px + py * py <= maxLen2) {
+                pf[x] = cv::Vec2f(static_cast<float>(px), static_cast<float>(py));
+            }
+        }
+    }
+    const Mat resP = flowResidual(cur, other, predField);
+
+    const float maxX = static_cast<float>(flow.cols - 1);
+    const float maxY = static_cast<float>(flow.rows - 1);
+    int n = 0;
+
+    for (int pass = 0; pass < 2; ++pass) {          // pass 0: textured pixels, pass 1: flat pixels
+        const Mat zone = planeSupportZone(pm, flow, valid, radius);
+        Mat resV, dIn, dOut;
+        if (pass == 0) resV = flowResidual(cur, other, flow);
+        else texturedStructureDistances(pm, flow, valid, texOk, flowResidual(cur, other, flow), staticResidual(cur, other), dIn, dOut);
+
+        for (int y = 0; y < flow.rows; ++y) {
+            cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+            const uchar* v = valid.ptr<uchar>(y);
+            const uchar* zn = zone.ptr<uchar>(y);
+            const uchar* tx = texOk.ptr<uchar>(y);
+            const cv::Vec2f* pf = predField.ptr<cv::Vec2f>(y);
+            const float* rp = resP.ptr<float>(y);
+            const float* rv = pass == 0 ? resV.ptr<float>(y) : nullptr;
+            const float* di = pass == 1 ? dIn.ptr<float>(y) : nullptr;
+            const float* dout = pass == 1 ? dOut.ptr<float>(y) : nullptr;
+
+            for (int x = 0; x < flow.cols; ++x) {
+                if (!v[x] || !zn[x]) continue;
+                const float pm2 = pf[x][0] * pf[x][0] + pf[x][1] * pf[x][1];
+                const float vm2 = f[x][0] * f[x][0] + f[x][1] * f[x][1];
+                if (pm2 < kOffSlowMinPredPx * kOffSlowMinPredPx) continue;
+                if (vm2 >= kOffSlowFrac * kOffSlowFrac * pm2) continue;   // not "much slower than predicted"
+
+                if (pass == 0) {
+                    if (!tx[x]) continue;
+                    if (!(rv[x] > kOffRefuteResid)) continue;              // the images do not refute it
+                    const float lx = static_cast<float>(x) + pf[x][0];
+                    const float ly = static_cast<float>(y) + pf[x][1];
+                    const bool lands = lx >= 0.0f && lx <= maxX && ly >= 0.0f && ly <= maxY;
+                    if (lands && !(rp[x] < kOffPredBetter * rv[x])) continue;   // must explain it clearly better
+                } else {
+                    if (tx[x]) continue;
+                    if (!(di[x] <= radius && di[x] < dout[x])) continue;   // nearest textured structure must agree with the plane
+                }
+
+                f[x] = pf[x];
+                touched.at<uchar>(y, x) = 255;
+                ++n;
+            }
+        }
+    }
+    if (changed) *changed = n;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_initEngine(JNIEnv* env, jobject) {
     try {
@@ -1262,16 +1769,18 @@ Java_com_openvectorblur_NativeFlow_initEngine(JNIEnv* env, jobject) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_configure(JNIEnv* env, jobject,
                                              jboolean overlayTracking, jboolean fineDetail,
-                                             jboolean largeMotion) {
+                                             jboolean largeMotion, jboolean fastMotion) {
     try {
         std::lock_guard<std::mutex> lock(flowMutex);
         const bool o = (overlayTracking == JNI_TRUE);
         const bool f = (fineDetail == JNI_TRUE);
         const bool l = (largeMotion == JNI_TRUE);
-        if (o == gOverlay && f == gFine && l == gLargeMotion) return;
+        const bool m = (fastMotion == JNI_TRUE);
+        if (o == gOverlay && f == gFine && l == gLargeMotion && m == gFast) return;
         gLargeMotion = l;
         gOverlay = o;
         gFine = f;
+        gFast = m;
         if (disFlow) applyDisSettings();   // otherwise initEngine will do it
         cache = FlowCache();               // flows depend on these settings
     } catch (const std::exception& e) {
@@ -1392,9 +1901,14 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         const float maxMag = kMaxMagFrac * static_cast<float>(std::max(width, height));
         const float maxMag2 = maxMag * maxMag;
 
-        Mat fwdOk, backOk, fwdValid, backValid;
-        consistencyFilter(flowFwd, flowFwdCheck, thresh, maxMag2, fwdOk, fwdValid);
-        consistencyFilter(flowBack, flowBackCheck, thresh, maxMag2, backOk, backValid);
+        const float offMaxMag = kOffMaxMagFrac * static_cast<float>(std::max(width, height));
+        const float offMaxMag2 = offMaxMag * offMaxMag;
+
+        Mat fwdOk, backOk, fwdValid, backValid, fwdOff, backOff;
+        consistencyFilter(flowFwd, flowFwdCheck, thresh, maxMag2, fwdOk, fwdValid,
+                          gFast ? &fwdOff : nullptr, offMaxMag2);
+        consistencyFilter(flowBack, flowBackCheck, thresh, maxMag2, backOk, backValid,
+                          gFast ? &backOff : nullptr, offMaxMag2);
 
         // 1) Fit the camera model from *measured* vectors only (before any
         //    filling), so borrowed or guessed vectors cannot bias it.
@@ -1408,16 +1922,48 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
                               fwdValid, backValid, alphaEff);
             invalidateWhere(alphaEff, kOverlayInvalidAlpha, fwdOk,  fwdValid);
             invalidateWhere(alphaEff, kOverlayInvalidAlpha, backOk, backValid);
+            if (gFast) {
+                Mat ovMask;
+                cv::compare(alphaEff, static_cast<double>(kOverlayInvalidAlpha), ovMask, cv::CMP_GT);
+                fwdOff.setTo(0, ovMask);
+                backOff.setTo(0, ovMask);
+            }
+        }
+
+        Mat texOk;
+        if (kUseGlobalFallback || gFast) buildTextureMask(currGray, texOk);
+
+        // 0b) Fast-motion recovery: vectors that land outside the frame could not be
+        //     checked above. Validate them against a plane model and against the
+        //     measured opposite-direction vector (see recoverOffFrame). Each direction
+        //     is cross-checked against a snapshot of the other one's VERIFIED vectors.
+        PlaneMotion offPmF, offPmB;   // plane models of fast-motion recovery (ok == false if unused)
+        Mat fwdTouched = Mat::zeros(fwdOk.size(), CV_8UC1), backTouched = Mat::zeros(fwdOk.size(), CV_8UC1);
+        if (gFast) {
+            const Mat fwdOk0 = fwdOk.clone(),  fwdValid0 = fwdValid.clone();
+            const Mat backOk0 = backOk.clone(), backValid0 = backValid.clone();
+            const int minCand = static_cast<int>(kOffMinPixelFrac * static_cast<float>(px));
+            const float minMag = kOffMinMagFrac * static_cast<float>(std::max(width, height));
+            if (countFastOffFrameCandidates(flowFwd,  fwdOff,  fwdValid,  minMag) >= minCand ||
+                countFastOffFrameCandidates(flowBack, backOff, backValid, minMag) >= minCand) {
+                offPmF = fitFastPlane(flowFwd,  fwdOff,  texOk, fwdOk,  fwdValid);
+                offPmB = fitFastPlane(flowBack, backOff, texOk, backOk, backValid);
+            }
+            int nF = 0, nB = 0;
+            recoverFastMotion(flowFwd,  fwdOff,  texOk, currGray, nextGray, backOk0, backValid0, offPmF, offPmB, offMaxMag, fwdOk,  fwdValid,  fwdTouched,  &nF);
+            recoverFastMotion(flowBack, backOff, texOk, currGray, prevGray, fwdOk0,  fwdValid0,  offPmB, offPmF, offMaxMag, backOk, backValid, backTouched, &nB);
+            int aF = 0, aB = 0;
+            arbitrateWithPlane(offPmF, currGray, nextGray, texOk, offMaxMag, fwdOk,  fwdValid,  fwdTouched,  &aF);
+            arbitrateWithPlane(offPmB, currGray, prevGray, texOk, offMaxMag, backOk, backValid, backTouched, &aB);
+            (void)aF; (void)aB;
         }
 
         GlobalMotion gFwd, gBack;
         PlaneMotion pFwd, pBack;
         if (kUseGlobalFallback) {
-            Mat texOk;
-            buildTextureMask(currGray, texOk);
             gFwd  = estimateGlobalMotion(fwdOk,  fwdValid,  texOk);
             gBack = estimateGlobalMotion(backOk, backValid, texOk);
-            if (gFine) {
+            if (gFine || offPmF.ok || offPmB.ok) {
                 pFwd  = estimatePlaneMotion(fwdOk,  fwdValid,  texOk);
                 pBack = estimatePlaneMotion(backOk, backValid, texOk);
             }
@@ -1433,7 +1979,8 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
 
         // 2) Borrow from the other direction where only one passed.
         if (kUseCrossFill) {
-            crossFill(fwdOk, fwdValid, backOk, backValid);
+            if (gFast) crossFillScaled(fwdOk, fwdValid, backOk, backValid, offPmF, offPmB);
+            else       crossFill(fwdOk, fwdValid, backOk, backValid);
         }
 
         // 2b) Overlay region (+ margin): interpolate smoothly from everything
@@ -1449,8 +1996,19 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
 
         // 3) Rejected pixels near valid ones copy the nearest valid vector
         //    (keeps fast objects' interiors moving with the object).
-        fillRejectedNearest(fwdOk,  fwdValid,  kFillMaxDistPx);
-        fillRejectedNearest(backOk, backValid, kFillMaxDistPx);
+        // Vectors that fast-motion recovery put there (plane model) may not donate to the
+        // remaining rejected pixels: they would carry ground motion into whatever lies next
+        // to the ground (a static HUD panel). Measured vectors donate exactly as before.
+        if (gFast) {
+            Mat fwdDonors, backDonors, notT;
+            cv::bitwise_not(fwdTouched, notT);  cv::bitwise_and(fwdValid, notT, fwdDonors);
+            cv::bitwise_not(backTouched, notT); cv::bitwise_and(backValid, notT, backDonors);
+            fillRejectedNearest(fwdOk,  fwdValid,  kFillMaxDistPx, &fwdDonors);
+            fillRejectedNearest(backOk, backValid, kFillMaxDistPx, &backDonors);
+        } else {
+            fillRejectedNearest(fwdOk,  fwdValid,  kFillMaxDistPx);
+            fillRejectedNearest(backOk, backValid, kFillMaxDistPx);
+        }
 
         // 4) Whatever is still rejected (far from any valid vector) gets the
         //    camera's motion.
