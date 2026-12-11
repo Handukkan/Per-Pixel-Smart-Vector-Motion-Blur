@@ -92,8 +92,11 @@ object VideoBlurProcessor {
     /** Finer, slower optical flow for small fast detail (asphalt, grass, gravel). */
     @Volatile var fineDetail = true
 
-    /** Block-match objects that move too far per frame for the optical flow. Slower. */
+    /** Block matching for objects that jump too far per frame. Disabled: it has no UI switch and stays off. */
     @Volatile var largeMotion = false
+
+    /** Recover vectors for very fast motion (forward / zoom over ground, hard pans) that leaves the frame. */
+    @Volatile var fastMotion = true
 
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
@@ -106,8 +109,11 @@ object VideoBlurProcessor {
                 }
             }
         }
-        NativeFlow.configure(overlayTracking, fineDetail, largeMotion)
-        log.d("Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail largeMotion=$largeMotion")
+        NativeFlow.configure(overlayTracking, fineDetail, largeMotion, fastMotion)
+        log.d(
+            "Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail " +
+                "largeMotion=$largeMotion fastMotion=$fastMotion"
+        )
     }
 
     /**

@@ -58,7 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var samplesLabel: TextView
     private lateinit var overlaySwitch: SwitchCompat
     private lateinit var fineSwitch: SwitchCompat
-    private lateinit var largeSwitch: SwitchCompat
+    private lateinit var fastSwitch: SwitchCompat
     private lateinit var selectButton: MaterialButton
     private lateinit var exportButton: MaterialButton
     private lateinit var progress: LinearProgressIndicator
@@ -221,14 +221,14 @@ class MainActivity : AppCompatActivity() {
             setTextColor(onSurfaceVariant)
             textSize = 12f
         }
-        largeSwitch = SwitchCompat(this).apply {
-            text = "Large motion"
+        fastSwitch = SwitchCompat(this).apply {
+            text = "Fast motion"
             setTextColor(onSurface)
-            isChecked = VideoBlurProcessor.largeMotion
+            isChecked = VideoBlurProcessor.fastMotion
         }
-        val largeHint = TextView(this).apply {
-            text = "Re-finds objects that jump a long way between frames (for example a " +
-                "stripe crossing the screen). Slower preview and export."
+        val fastHint = TextView(this).apply {
+            text = "Blurs very fast motion such as the ground rushing past when moving forward or " +
+                "zooming (radial blur) and hard pans, which would otherwise stay sharp."
             setTextColor(onSurfaceVariant)
             textSize = 12f
         }
@@ -236,8 +236,8 @@ class MainActivity : AppCompatActivity() {
         content.addView(overlayHint, labelParams(top = 2.dp()))
         content.addView(fineSwitch, labelParams(top = 12.dp()))
         content.addView(fineHint, labelParams(top = 2.dp()))
-        content.addView(largeSwitch, labelParams(top = 12.dp()))
-        content.addView(largeHint, labelParams(top = 2.dp()))
+        content.addView(fastSwitch, labelParams(top = 12.dp()))
+        content.addView(fastHint, labelParams(top = 2.dp()))
 
         // Buttons
         selectButton = MaterialButton(this).apply {
@@ -311,8 +311,8 @@ class MainActivity : AppCompatActivity() {
             VideoBlurProcessor.fineDetail = checked
             schedulePreview(immediate = true)
         }
-        largeSwitch.setOnCheckedChangeListener { _, checked ->
-            VideoBlurProcessor.largeMotion = checked
+        fastSwitch.setOnCheckedChangeListener { _, checked ->
+            VideoBlurProcessor.fastMotion = checked
             schedulePreview(immediate = true)
         }
     }
@@ -348,7 +348,7 @@ class MainActivity : AppCompatActivity() {
         samplesSlider.isEnabled = !exporting
         overlaySwitch.isEnabled = !exporting
         fineSwitch.isEnabled = !exporting
-        largeSwitch.isEnabled = !exporting
+        fastSwitch.isEnabled = !exporting
         selectButton.isEnabled = !exporting
         exportButton.isEnabled = enabled
     }
@@ -412,7 +412,7 @@ class MainActivity : AppCompatActivity() {
         val samples = samplesSlider.value.roundToInt()
         VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
         VideoBlurProcessor.fineDetail = fineSwitch.isChecked
-        VideoBlurProcessor.largeMotion = largeSwitch.isChecked
+        VideoBlurProcessor.fastMotion = fastSwitch.isChecked
 
         previewJob?.cancel()
         previewJob = lifecycleScope.launch {
@@ -454,7 +454,7 @@ class MainActivity : AppCompatActivity() {
         val samples = samplesSlider.value.roundToInt()
         VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
         VideoBlurProcessor.fineDetail = fineSwitch.isChecked
-        VideoBlurProcessor.largeMotion = largeSwitch.isChecked
+        VideoBlurProcessor.fastMotion = fastSwitch.isChecked
 
         previewJob?.cancel()
         exporting = true
