@@ -10,8 +10,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
-import android.graphics.LinearGradient
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -88,7 +86,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scroll: ScrollView
     private lateinit var contentColumn: LinearLayout
     private lateinit var bottomBar: LinearLayout
-    private lateinit var trail: MotionTrailView
 
     // Preview
     private lateinit var previewImage: ImageView
@@ -172,11 +169,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        trail.start()
     }
 
     override fun onStop() {
-        trail.stop()
         super.onStop()
     }
 
@@ -226,51 +221,24 @@ class MainActivity : AppCompatActivity() {
         presetGroup.check(chipPresets.entries.first { it.value.name == "Cinematic" }.key)
         applyingPreset = false
 
-        playEntrance(listOf(header, previewCard, timelineCard, lookCard, engineCard, diagnosticsCard))
     }
 
     private fun columnParams(top: Int) = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(top) }
 
-    private fun playEntrance(views: List<View>) {
-        views.forEachIndexed { i, v ->
-            v.alpha = 0f
-            v.translationY = dpf(18f)
-            v.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setStartDelay(60L * i)
-                .setDuration(380L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-        }
-    }
-
     private fun buildHeader(): View {
-        val banner = FrameLayout(this).apply {
-            background = roundedBackground(Palette.card, 24f, Palette.stroke, 1)
-            clipToOutline = true
-        }
-        trail = MotionTrailView(this)
-        banner.addView(trail, FrameLayout.LayoutParams(MATCH, MATCH))
-
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(18), dp(14), dp(18))
+            setPadding(dp(4), dp(12), 0, dp(8))
         }
 
         val name = "OpenVectorBlur"
         val title = TextView(this).apply {
             text = name
-            textSize = 26f
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = -0.02f
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(Palette.text)
         }
-        title.paint.shader = LinearGradient(
-            0f, 0f, title.paint.measureText(name), 0f,
-            intArrayOf(Palette.violet, Palette.cyan), null, Shader.TileMode.CLAMP
-        )
         val subtitle = TextView(this).apply {
             text = "Per-pixel vector motion blur"
             textSize = 13f
@@ -288,7 +256,7 @@ class MainActivity : AppCompatActivity() {
             setColorFilter(Palette.text)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(11), dp(11), dp(11), dp(11))
-            background = roundedBackground(withAlpha(Palette.bg, 0xB0), 22f, Palette.stroke, 1)
+            background = roundedBackground(Palette.card, 22f)
             contentDescription = "Credits"
             isClickable = true
             isFocusable = true
@@ -296,8 +264,7 @@ class MainActivity : AppCompatActivity() {
         }
         row.addView(credits, LinearLayout.LayoutParams(dp(44), dp(44)))
 
-        banner.addView(row, FrameLayout.LayoutParams(MATCH, WRAP))
-        return banner
+        return row
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -318,16 +285,14 @@ class MainActivity : AppCompatActivity() {
         frame.addView(previewImage, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER))
 
         // Empty state: a dashed drop-zone that opens the picker.
-        val dashed = roundedBackground(withAlpha(Palette.violet, 0x10), 18f).apply {
-            setStroke(dp(1), withAlpha(Palette.violet, 0x90), dpf(6f), dpf(5f))
-        }
+        val dashed = roundedBackground(Palette.well, 16f)
         val badgeCircle = FrameLayout(this).apply {
-            background = roundedBackground(withAlpha(Palette.violet, 0x28), 30f)
+            background = roundedBackground(Palette.cardHi, 30f)
         }
         badgeCircle.addView(
             ImageView(this).apply {
                 setImageResource(R.drawable.ic_video)
-                setColorFilter(Palette.violet)
+                setColorFilter(Palette.text)
             },
             FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
         )
@@ -358,7 +323,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         // Overlays
-        badge = pill("BLURRED", Palette.violet).apply { visibility = View.GONE }
+        badge = pill("Blurred", Palette.accent).apply { visibility = View.GONE }
         frame.addView(badge, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
             setMargins(dp(12), dp(12), 0, 0)
         })
@@ -369,7 +334,7 @@ class MainActivity : AppCompatActivity() {
         frame.addView(timecodePill, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.START).apply {
             setMargins(dp(12), 0, 0, dp(12))
         })
-        compareHint = pill("HOLD TO COMPARE", Palette.textDim).apply { visibility = View.GONE }
+        compareHint = pill("Hold to compare", Palette.textDim).apply { visibility = View.GONE }
         frame.addView(compareHint, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.END).apply {
             setMargins(0, 0, dp(12), dp(12))
         })
@@ -378,7 +343,7 @@ class MainActivity : AppCompatActivity() {
             isIndeterminate = true
             indicatorSize = dp(20)
             trackThickness = dp(3)
-            setIndicatorColor(Palette.cyan)
+            setIndicatorColor(Palette.accent)
         }
         previewBusy = FrameLayout(this).apply {
             background = roundedBackground(withAlpha(Palette.bg, 0xCC), 16f)
@@ -417,7 +382,7 @@ class MainActivity : AppCompatActivity() {
         text = label
         textSize = 11f
         typeface = Typeface.DEFAULT_BOLD
-        letterSpacing = 0.08f
+        letterSpacing = 0f
         setTextColor(color)
         setPadding(dp(10), dp(5), dp(10), dp(5))
         background = roundedBackground(withAlpha(Palette.bg, 0xCC), 12f)
@@ -425,7 +390,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildResultCard(): View {
         val card = sectionCard()
-        card.strokeColor = withAlpha(Palette.ok, 0x80)
         card.visibility = View.GONE
         val body = cardBody(card)
 
@@ -493,7 +457,7 @@ class MainActivity : AppCompatActivity() {
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(sectionLabel("TIMELINE"), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(sectionLabel("Timeline"), LinearLayout.LayoutParams(0, WRAP, 1f))
             addView(timelineLabel)
         }
         body.addView(head)
@@ -531,8 +495,8 @@ class MainActivity : AppCompatActivity() {
                 text = preset.name
                 isCheckable = true
                 isCheckedIconVisible = false
-                chipBackgroundColor = ColorStateList(states, intArrayOf(withAlpha(Palette.violet, 0x38), Palette.cardHi))
-                chipStrokeColor = ColorStateList(states, intArrayOf(Palette.violet, Palette.stroke))
+                chipBackgroundColor = ColorStateList(states, intArrayOf(Palette.stroke, Palette.cardHi))
+                chipStrokeColor = ColorStateList(states, intArrayOf(Palette.accent, Palette.stroke))
                 chipStrokeWidth = dpf(1f)
                 setTextColor(ColorStateList(states, intArrayOf(Palette.text, Palette.textDim)))
             }
@@ -592,7 +556,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildEngineCard(): View {
         val card = sectionCard()
         val body = cardBody(card)
-        body.addView(sectionLabel("MOTION ENGINE"))
+        body.addView(sectionLabel("Motion engine"))
 
         overlaySwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.overlayTracking }
         fineSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fineDetail }
@@ -668,7 +632,7 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { setLogExpanded(!logExpanded) }
-            addView(sectionLabel("DIAGNOSTICS"), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(sectionLabel("Diagnostics"), LinearLayout.LayoutParams(0, WRAP, 1f))
             addView(copy, LinearLayout.LayoutParams(dp(40), dp(40)))
             addView(logChevron, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginStart = dp(4) })
         }
@@ -744,7 +708,7 @@ class MainActivity : AppCompatActivity() {
             isIndeterminate = false
             trackThickness = dp(8)
             trackCornerRadius = dp(4)
-            setIndicatorColor(Palette.violet)
+            setIndicatorColor(Palette.accent)
             trackColor = Palette.cardHi
             setProgressCompat(0, false)
         }
@@ -783,10 +747,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun sectionLabel(label: String) = TextView(this).apply {
         text = label
-        textSize = 11f
-        typeface = Typeface.DEFAULT_BOLD
-        letterSpacing = 0.12f
-        setTextColor(Palette.textDim)
+        textSize = 14f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(Palette.text)
     }
 
     private fun valuePill() = TextView(this).apply {
@@ -794,17 +757,17 @@ class MainActivity : AppCompatActivity() {
         textSize = 13f
         setTextColor(Palette.text)
         setPadding(dp(10), dp(4), dp(10), dp(4))
-        background = roundedBackground(Palette.cardHi, 10f, Palette.stroke, 1)
+        background = roundedBackground(Palette.cardHi, 8f)
     }
 
     private fun styleSlider(slider: Slider) {
         slider.labelBehavior = LabelFormatter.LABEL_GONE
         slider.trackHeight = dp(6)
         slider.thumbRadius = dp(11)
-        slider.trackActiveTintList = ColorStateList.valueOf(Palette.violet)
+        slider.trackActiveTintList = ColorStateList.valueOf(Palette.accent)
         slider.trackInactiveTintList = ColorStateList.valueOf(Palette.cardHi)
         slider.thumbTintList = ColorStateList.valueOf(Palette.text)
-        slider.haloTintList = ColorStateList.valueOf(withAlpha(Palette.violet, 0x40))
+        slider.haloTintList = ColorStateList.valueOf(withAlpha(Palette.accent, 0x30))
     }
 
     private fun paramRow(title: String, description: String, slider: Slider, pill: TextView): View =
@@ -884,7 +847,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun tonalButton(label: String, @DrawableRes icon: Int): MaterialButton =
         styledButton(label, icon, Palette.text, com.google.android.material.R.attr.materialButtonStyle).apply {
-            backgroundTintList = ColorStateList.valueOf(withAlpha(Palette.violet, 0x38))
+            backgroundTintList = ColorStateList.valueOf(Palette.stroke)
         }
 
     // ---- labels + state ----------------------------------------------------------------
@@ -1073,14 +1036,14 @@ class MainActivity : AppCompatActivity() {
     /** Shows the blurred frame, or the untouched one while the user holds the preview. */
     private fun refreshPreviewImage() {
         if (exporting) {
-            badge.text = "LIVE EXPORT"
-            badge.setTextColor(Palette.cyan)
+            badge.text = "Live export"
+            badge.setTextColor(Palette.accent)
             return // frames are pushed by processVideo's onFramePreview
         }
         val showOriginal = comparing && originalBitmap != null && originalAtMs == blurredAtMs
         previewImage.setImageBitmap(if (showOriginal) originalBitmap else blurredBitmap)
-        badge.text = if (showOriginal) "ORIGINAL" else "BLURRED"
-        badge.setTextColor(if (showOriginal) Palette.cyan else Palette.violet)
+        badge.text = if (showOriginal) "Original" else "Blurred"
+        badge.setTextColor(if (showOriginal) Palette.accent else Palette.accent)
     }
 
     // ---- hold to compare ---------------------------------------------------------------
