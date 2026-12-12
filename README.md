@@ -47,7 +47,7 @@ For each frame N, the export pipeline runs:
 1. **Decode:** MediaCodec to SurfaceTexture to RGBA frame.
 2. **Grayscale:** frames N-1, N and N+1 are converted for flow estimation.
 3. **Flow:** `NativeFlow.computeBidirectionalVectors` (C++ / OpenCV DIS) produces forward and backward vectors, filtered and smoothed as described above.
-4. **Blur:** a GLES 3.2 fragment shader (`rsmb_vector_blur.frag`) blurs frame N along those vectors.
+4. **Blur:** a GLES 3.2 fragment shader (`rsmb_vector_blur.frag`) blurs frame N along those vectors. A small tile-max pass (`rsmb_tilemax.frag`) first finds the fastest vectors near every pixel, so a fast object also smears over the still background beside it, and the background shows through its soft edges, as in RSMB. Motion relative to the frame's dominant (camera) motion decides what is in front.
 5. **Encode:** MediaCodec (AVC) and MediaMuxer write the output MP4.
 
 ## Controls
@@ -121,7 +121,8 @@ app/src/main/
 │   ├── optical_flow_engine.cpp  # DIS flow, consistency check, RANSAC fallback, fast-motion recovery
 │   └── CMakeLists.txt
 └── assets/
-    ├── rsmb_vector_blur.frag    # Vector blur fragment shader
+    ├── rsmb_vector_blur.frag    # Vector blur fragment shader (reconstruction filter)
+    ├── rsmb_tilemax.frag        # Tile-max pass for the blur shader
     └── fullscreen.vert
 tools/
 └── fast-motion-test/            # Desktop test bench for the flow engine (synthetic scenes + ground truth)
@@ -129,7 +130,7 @@ tools/
 
 ## Tuning
 
-Advanced quality and speed settings are constants at the top of `optical_flow_engine.cpp`, such as `kFlowScale` (flow resolution), `kRadius` / `kRadiusFast` (smoothing windows) and the RANSAC parameters. If forward-only and backward-only smears go the same direction on your build, flip `BACK_SIGN` in the shader.
+Advanced quality and speed settings are constants at the top of `optical_flow_engine.cpp`, such as `kFlowScale` (flow resolution), `kRadius` / `kRadiusFast` (smoothing windows) and the RANSAC parameters. If forward-only and backward-only smears go the same direction on your build, flip `BACK_SIGN` in the shader. The blur shader's depth softness (`DEPTH_SOFT_*`) and trail tolerance (`TRAIL_TOL_*`) are constants at its top. `tools/shader-test` runs the shaders on synthetic scenes against a brute-force motion blur (needs `moderngl`, `numpy`, `scipy`, `pillow` and a software GL such as Mesa).
 
 ## Built With
 
