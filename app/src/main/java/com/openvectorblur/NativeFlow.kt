@@ -12,9 +12,17 @@ object NativeFlow {
      *                        and keep opaque overlays sharp.
      * @param fineDetail      slower, finer flow for small / fast / low-contrast detail (asphalt, grass).
      * @param largeMotion     re-find objects that jump too far for the optical flow (block matching).
+     * @param fastMotion      recover vectors for very fast motion (camera moving forward or zooming over
+     *                        ground, hard pans): pixels that leave the frame can not be verified and used
+     *                        to be discarded, which left the fastest pixels without blur.
      * Cheap when nothing changed; call it before exporting or previewing.
      */
-    external fun configure(overlayTracking: Boolean, fineDetail: Boolean, largeMotion: Boolean)
+    external fun configure(
+        overlayTracking: Boolean,
+        fineDetail: Boolean,
+        largeMotion: Boolean,
+        fastMotion: Boolean
+    )
 
     external fun computeBidirectionalVectors(
         prevGrayArr: ByteArray,

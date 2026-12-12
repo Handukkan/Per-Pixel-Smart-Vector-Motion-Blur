@@ -52,7 +52,7 @@ import kotlin.math.roundToInt
  *
  * - Frame count, per-frame timestamps, width/height and rotation are preserved (no interpolation).
  * - All frames and vectors are kept in GL "bottom-up" row order so pixel rows, vector Y and UV agree.
- * - Motion vectors returned by NativeFlow are expected in UV units (as consumed by rsmb_vector_blur.frag).
+ * - Motion vectors returned by NativeFlow are in pixels of the flow texture (as consumed by rsmb_vector_blur.frag).
  *
  * Diagnostics: every public entry point wraps its whole pipeline in try / catch (Throwable) / finally.
  * On failure the exact pipeline step and the full stack trace are sent to the `onLog` callback (and to
@@ -92,8 +92,11 @@ object VideoBlurProcessor {
     /** Finer, slower optical flow for small fast detail (asphalt, grass, gravel). */
     @Volatile var fineDetail = true
 
-    /** Block-match objects that move too far per frame for the optical flow. Slower. */
+    /** Block matching for objects that jump too far per frame. Disabled: it has no UI switch and stays off. */
     @Volatile var largeMotion = false
+
+    /** Recover vectors for very fast motion (forward / zoom over ground, hard pans) that leaves the frame. */
+    @Volatile var fastMotion = true
 
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
@@ -106,8 +109,11 @@ object VideoBlurProcessor {
                 }
             }
         }
-        NativeFlow.configure(overlayTracking, fineDetail, largeMotion)
-        log.d("Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail largeMotion=$largeMotion")
+        NativeFlow.configure(overlayTracking, fineDetail, largeMotion, fastMotion)
+        log.d(
+            "Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail " +
+                "largeMotion=$largeMotion fastMotion=$fastMotion"
+        )
     }
 
     /**
@@ -1106,12 +1112,71 @@ void main() {
         )
         private val locFrame = GL.glGetUniformLocation(program, "uCurrentFrame")
         private val locVectors = GL.glGetUniformLocation(program, "uMotionVectors")
+        private val locTileMax = GL.glGetUniformLocation(program, "uTileMax")
         private val locBlur = GL.glGetUniformLocation(program, "uBlurAmount")
         private val locSamples = GL.glGetUniformLocation(program, "uSamples")
+        private val locTileSize = GL.glGetUniformLocation(program, "uTileSize")
+        private val locDominant = GL.glGetUniformLocation(program, "uDominant")
+
+        // Tile-max passes: the longest forward / backward vector of every TILE x TILE block, so a pixel
+        // beside a fast object can tell that something fast may smear over it (see rsmb_tilemax.frag).
+        private val tileProgram = linkProgram(
+            readAsset(context, "fullscreen.vert"),
+            readAsset(context, "rsmb_tilemax.frag")
+        )
+        private val locTileSrc = GL.glGetUniformLocation(tileProgram, "uSrc")
+        private val locTileEdge = GL.glGetUniformLocation(tileProgram, "uTile")
+        private val locTileAxis = GL.glGetUniformLocation(tileProgram, "uAxis")
+        private val tile = (max(w, h) / 48).coerceIn(16, 64)
+        private val tilesX = (w + tile - 1) / tile
+        private val tilesY = (h + tile - 1) / tile
+
         private val frameTex = createStorageTexture(w, h, GL.GL_RGBA8, GL.GL_LINEAR)
         private val vectorTex = createStorageTexture(w, h, GL.GL_RGBA16F, GL.GL_NEAREST)
+        private val tileTexX = createStorageTexture(tilesX, h, GL.GL_RGBA16F, GL.GL_NEAREST)       // reduced along x
+        private val tileTexXY = createStorageTexture(tilesX, tilesY, GL.GL_RGBA16F, GL.GL_NEAREST) // then along y
+        private val tileFboX = createFloatFbo(tileTexX, "tile-x")
+        private val tileFboXY = createFloatFbo(tileTexXY, "tile-xy")
         private val vectorBuf: FloatBuffer =
             ByteBuffer.allocateDirect(w * h * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
+        // Median of a sparse sample of the vector field = the motion of the picture as a whole
+        // (camera motion). The shader treats whatever moves differently from it as being in front.
+        private val domStep = max(1, Math.sqrt(w.toDouble() * h / 4096.0).toInt())
+        private val domScratch = FloatArray(((w + domStep - 1) / domStep) * ((h + domStep - 1) / domStep))
+        private val dominant = FloatArray(4)
+
+        private fun createFloatFbo(texture: Int, what: String): Int {
+            val ids = IntArray(1)
+            GL.glGenFramebuffers(1, ids, 0)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, ids[0])
+            GL.glFramebufferTexture2D(
+                GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, texture, 0
+            )
+            val status = GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            check(status == GL.GL_FRAMEBUFFER_COMPLETE) {
+                "RGBA16F $what framebuffer incomplete (status=0x${Integer.toHexString(status)})"
+            }
+            return ids[0]
+        }
+
+        private fun updateDominantMotion(vectors: FloatArray) {
+            for (c in 0 until 4) {
+                var n = 0
+                var y = 0
+                while (y < h) {
+                    var x = 0
+                    while (x < w) {
+                        domScratch[n++] = vectors[(y * w + x) * 4 + c]
+                        x += domStep
+                    }
+                    y += domStep
+                }
+                java.util.Arrays.sort(domScratch, 0, n)
+                dominant[c] = domScratch[n / 2]
+            }
+        }
 
         /**
          * Draws the blurred [rgba] frame. With [target] == null it renders into the currently bound EGL
@@ -1124,12 +1189,6 @@ void main() {
             samples: Int,
             target: OffscreenTarget? = null
         ) {
-            if (target != null) {
-                target.bind()
-            } else {
-                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
-                GL.glViewport(0, 0, w, h)
-            }
             GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
 
             GL.glActiveTexture(GL.GL_TEXTURE0)
@@ -1144,17 +1203,55 @@ void main() {
             vectorBuf.position(0)
             GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, GL.GL_RGBA, GL.GL_FLOAT, vectorBuf)
 
+            updateDominantMotion(vectors)
+
+            // Tile-max reduction: vectors -> (tilesX x h) -> (tilesX x tilesY).
+            // Unit 2 (the final tile texture) is unbound meanwhile so no pass reads what it writes.
+            GL.glActiveTexture(GL.GL_TEXTURE2)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+            GL.glUseProgram(tileProgram)
+            GL.glUniform1i(locTileEdge, tile)
+
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboX)
+            GL.glViewport(0, 0, tilesX, h)
+            GL.glUniform1i(locTileSrc, 1)
+            GL.glUniform2i(locTileAxis, 1, 0)
+            quad.draw()
+
+            GL.glActiveTexture(GL.GL_TEXTURE3)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexX)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboXY)
+            GL.glViewport(0, 0, tilesX, tilesY)
+            GL.glUniform1i(locTileSrc, 3)
+            GL.glUniform2i(locTileAxis, 0, 1)
+            quad.draw()
+
+            GL.glActiveTexture(GL.GL_TEXTURE2)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexXY)
+
+            if (target != null) {
+                target.bind()
+            } else {
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+                GL.glViewport(0, 0, w, h)
+            }
+
             GL.glUseProgram(program)
             GL.glUniform1i(locFrame, 0)
             GL.glUniform1i(locVectors, 1)
+            GL.glUniform1i(locTileMax, 2)
             GL.glUniform1f(locBlur, blurAmount)
             GL.glUniform1i(locSamples, samples)
+            GL.glUniform1i(locTileSize, tile)
+            GL.glUniform4f(locDominant, dominant[0], dominant[1], dominant[2], dominant[3])
             quad.draw()
         }
 
         fun release() {
-            GL.glDeleteTextures(2, intArrayOf(frameTex, vectorTex), 0)
+            GL.glDeleteTextures(4, intArrayOf(frameTex, vectorTex, tileTexX, tileTexXY), 0)
+            GL.glDeleteFramebuffers(2, intArrayOf(tileFboX, tileFboXY), 0)
             GL.glDeleteProgram(program)
+            GL.glDeleteProgram(tileProgram)
         }
     }
 

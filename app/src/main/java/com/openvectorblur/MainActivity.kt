@@ -1,10 +1,15 @@
 package com.openvectorblur
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -12,28 +17,39 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.transition.AutoTransition
+import android.transition.TransitionManager
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.color.MaterialColors
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.slider.LabelFormatter
 import com.google.android.material.slider.Slider
 import com.google.android.material.snackbar.Snackbar
-import com.google.android.material.appbar.MaterialToolbar
+import com.hikkiv.openvectorblur.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,35 +57,96 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.max
 import kotlin.math.roundToInt
 
+private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+/**
+ * The app's only screen. All UI is built in code (no XML layouts). Everything that touches the
+ * processing pipeline goes through exactly the same VideoBlurProcessor calls as before:
+ * the three engine switches, renderSinglePreviewFrame() and processVideo().
+ */
 class MainActivity : AppCompatActivity() {
 
+    private data class Preset(val name: String, val blur: Float, val sensitivity: Float, val samples: Int)
+    private data class SavedVideo(val name: String, val uri: Uri)
+
+    // Quick starting points. They only move the three sliders; nothing else changes.
+    private val presets = listOf(
+        Preset("Subtle", 0.30f, 0.75f, 12),
+        Preset("Cinematic", 0.50f, 0.75f, 16),
+        Preset("Heavy", 1.00f, 0.75f, 24)
+    )
+    private val chipPresets = HashMap<Int, Preset>()
+
+    // Layout
     private lateinit var root: LinearLayout
-    private lateinit var preview: ImageView
-    private lateinit var previewHint: TextView
+    private lateinit var scroll: ScrollView
+    private lateinit var contentColumn: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+
+    // Preview
+    private lateinit var previewImage: ImageView
+    private lateinit var emptyState: View
+    private lateinit var badge: TextView
+    private lateinit var timecodePill: TextView
+    private lateinit var compareHint: TextView
+    private lateinit var previewBusy: View
+
+    // Controls
     private lateinit var timelineSlider: Slider
     private lateinit var timelineLabel: TextView
+    private lateinit var presetGroup: ChipGroup
     private lateinit var blurSlider: Slider
-    private lateinit var blurLabel: TextView
+    private lateinit var blurPill: TextView
     private lateinit var sensitivitySlider: Slider
-    private lateinit var sensitivityLabel: TextView
+    private lateinit var sensitivityPill: TextView
     private lateinit var samplesSlider: Slider
-    private lateinit var samplesLabel: TextView
-    private lateinit var overlaySwitch: SwitchCompat
-    private lateinit var fineSwitch: SwitchCompat
-    private lateinit var largeSwitch: SwitchCompat
+    private lateinit var samplesPill: TextView
+    private lateinit var overlaySwitch: MaterialSwitch
+    private lateinit var fineSwitch: MaterialSwitch
+    private lateinit var fastSwitch: MaterialSwitch
+
+    // Bottom bar
+    private lateinit var actionRow: View
     private lateinit var selectButton: MaterialButton
-    private lateinit var exportButton: MaterialButton
+    private lateinit var exportButton: GradientButton
+    private lateinit var exportPanel: View
+    private lateinit var percentText: TextView
+    private lateinit var statusText: TextView
     private lateinit var progress: LinearProgressIndicator
-    private lateinit var progressText: TextView
+    private lateinit var cancelButton: MaterialButton
+
+    // Result + diagnostics
+    private lateinit var resultCard: View
+    private lateinit var resultName: TextView
     private lateinit var logView: TextView
+    private lateinit var logBody: View
+    private lateinit var logChevron: ImageView
+    private lateinit var diagnosticsCard: View
     private val logBuffer = StringBuilder()
 
+    // State
     private var videoUri: Uri? = null
     private var durationMs: Long = 0L
     private var previewJob: Job? = null
+    private var previewToken = 0
+    private var exportJob: Job? = null
     private var exporting = false
+    private var applyingPreset = false
+    private var logExpanded = false
+    private var savedVideo: SavedVideo? = null
+
+    // Hold-to-compare
+    private var blurredBitmap: Bitmap? = null
+    private var blurredAtMs = -1L
+    private var originalBitmap: Bitmap? = null
+    private var originalAtMs = -1L
+    private var originalJob: Job? = null
+    private var comparing = false
+    private var compareHintDone = false
 
     private val pickVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) onVideoSelected(uri)
@@ -81,228 +158,445 @@ class MainActivity : AppCompatActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // No XML themes exist yet, so force a Material 3 dark theme programmatically.
-        setTheme(com.google.android.material.R.style.Theme_Material3_Dark_NoActionBar)
+        // Dark palette defined in res/values/themes.xml (the manifest theme stays as it was).
+        setTheme(R.style.Theme_OpenVectorBlur)
         super.onCreate(savedInstanceState)
         buildUi()
         updateLabels()
-        setControlsEnabled(false)
+        renderState()
+        refreshPreviewImage()
+    }
+
+    override fun onStart() {
+        super.onStart()
+    }
+
+    override fun onStop() {
+        super.onStop()
     }
 
     // ------------------------------------------------------------------------------------
     // UI construction
     // ------------------------------------------------------------------------------------
 
-    private fun Int.dp(): Int = (this * resources.displayMetrics.density).roundToInt()
-
-    private fun themeColor(attr: Int, fallback: Int): Int = MaterialColors.getColor(this, attr, fallback)
-
     private fun buildUi() {
-        val surface = themeColor(com.google.android.material.R.attr.colorSurface, Color.parseColor("#121212"))
-        val surfaceVariant = themeColor(
-            com.google.android.material.R.attr.colorSurfaceVariant, Color.parseColor("#2A2A2A")
-        )
-        val onSurface = themeColor(com.google.android.material.R.attr.colorOnSurface, Color.WHITE)
-        val onSurfaceVariant = themeColor(
-            com.google.android.material.R.attr.colorOnSurfaceVariant, Color.LTGRAY
-        )
-
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(surface)
+            setBackgroundColor(Palette.bg)
             fitsSystemWindows = true
         }
 
-        val toolbar = MaterialToolbar(this).apply {
-            title = "OpenVectorBlur (Per-Pixel RSMB)"
-            setTitleTextColor(onSurface)
-            setBackgroundColor(surface)
+        scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
-        
-        // Credits button (top right)
-        val creditsIcon = ContextCompat.getDrawable(this, android.R.drawable.ic_dialog_info)
-        	?.mutate()
-    		?.also { it.setTint(onSurface) }
-        toolbar.menu.add(0, 1, 0, "Credits").apply {
-        	icon = creditsIcon
-    		setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
-        }
-        
-        toolbar.setOnMenuItemClickListener { item ->
-            if (item.itemId == 1) {
-                startActivity(Intent(this, CreditsActivity::class.java))
-            true
-        	} else false
-        }
-        root.addView(toolbar, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-
-        val content = LinearLayout(this).apply {
+        contentColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16.dp(), 8.dp(), 16.dp(), 24.dp())
+            setPadding(dp(16), dp(8), dp(16), dp(20))
+        }
+        scroll.addView(contentColumn, ViewGroup.LayoutParams(MATCH, WRAP))
+        root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        root.addView(buildBottomBar(), LinearLayout.LayoutParams(MATCH, WRAP))
+        setContentView(root)
+
+        val header = buildHeader()
+        val previewCard = buildPreviewCard()
+        resultCard = buildResultCard()
+        val timelineCard = buildTimelineCard()
+        val lookCard = buildLookCard()
+        val engineCard = buildEngineCard()
+        val screenCard = buildScreenCard()
+        diagnosticsCard = buildDiagnosticsCard()
+
+        contentColumn.addView(header, columnParams(0))
+        contentColumn.addView(previewCard, columnParams(12))
+        contentColumn.addView(resultCard, columnParams(12))
+        contentColumn.addView(timelineCard, columnParams(12))
+        contentColumn.addView(lookCard, columnParams(12))
+        contentColumn.addView(engineCard, columnParams(12))
+        contentColumn.addView(screenCard, columnParams(12))
+        contentColumn.addView(diagnosticsCard, columnParams(12))
+
+        // Cinematic matches the slider defaults, so selecting it does not change anything.
+        applyingPreset = true
+        presetGroup.check(chipPresets.entries.first { it.value.name == "Cinematic" }.key)
+        applyingPreset = false
+
+    }
+
+    private fun columnParams(top: Int) = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(top) }
+
+    private fun buildHeader(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(12), 0, dp(8))
         }
 
-        // Preview area
-        val previewFrame = android.widget.FrameLayout(this).apply {
-            setBackgroundColor(surfaceVariant)
+        val name = "OpenVectorBlur"
+        val title = TextView(this).apply {
+            text = name
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Palette.text)
         }
-        preview = ImageView(this).apply {
+        val subtitle = TextView(this).apply {
+            text = "Per-pixel vector motion blur"
+            textSize = 13f
+            setTextColor(Palette.textDim)
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(title)
+            addView(subtitle)
+        }
+        row.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        val credits = ImageView(this).apply {
+            setImageResource(R.drawable.ic_info)
+            setColorFilter(Palette.text)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            background = roundedBackground(Palette.card, 22f)
+            contentDescription = "Credits"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { startActivity(Intent(this@MainActivity, CreditsActivity::class.java)) }
+        }
+        row.addView(credits, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+        return row
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildPreviewCard(): View {
+        val card = sectionCard()
+        val frame = FrameLayout(this).apply {
+            minimumHeight = dp(240)
+            setBackgroundColor(Palette.well)
+        }
+
+        previewImage = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
-            contentDescription = "RSMB motion blur preview"
+            maxHeight = dp(420)
+            contentDescription = "Motion blur preview"
+            visibility = View.GONE
         }
-        previewHint = TextView(this).apply {
-            text = "Select a video to preview the motion blur"
-            setTextColor(onSurfaceVariant)
-            gravity = Gravity.CENTER
-        }
-        previewFrame.addView(preview, android.widget.FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        previewFrame.addView(previewHint, android.widget.FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        content.addView(previewFrame, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 280.dp()
-        ))
+        frame.addView(previewImage, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER))
 
-        // Timeline
-        timelineLabel = label(onSurface)
+        // Empty state: a dashed drop-zone that opens the picker.
+        val dashed = roundedBackground(Palette.well, 16f)
+        val badgeCircle = FrameLayout(this).apply {
+            background = roundedBackground(Palette.cardHi, 30f)
+        }
+        badgeCircle.addView(
+            ImageView(this).apply {
+                setImageResource(R.drawable.ic_video)
+                setColorFilter(Palette.text)
+            },
+            FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+        )
+        emptyState = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            // MATCH_PARENT alone wraps the content inside a ScrollView, leaving it stuck at the top.
+            // 240dp frame minus the 12dp margins.
+            minimumHeight = dp(216)
+            background = dashed
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Select a video"
+            setOnClickListener { pickVideo.launch(arrayOf("video/*")) }
+            addView(badgeCircle, LinearLayout.LayoutParams(dp(60), dp(60)))
+            addView(TextView(context).apply {
+                text = "Select a video"
+                textSize = 17f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Palette.text)
+            }, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(14) })
+            addView(TextView(context).apply {
+                text = "Pick a clip to preview the motion blur"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(Palette.textDim)
+            }, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(4) })
+        }
+        frame.addView(emptyState, FrameLayout.LayoutParams(MATCH, MATCH).apply {
+            setMargins(dp(12), dp(12), dp(12), dp(12))
+        })
+
+        // Overlays
+        badge = pill("Blurred", Palette.accent).apply { visibility = View.GONE }
+        frame.addView(badge, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
+            setMargins(dp(12), dp(12), 0, 0)
+        })
+        timecodePill = pill("0:00.000", Palette.text).apply {
+            typeface = Typeface.MONOSPACE
+            visibility = View.GONE
+        }
+        frame.addView(timecodePill, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(12), 0, 0, dp(12))
+        })
+        compareHint = pill("Hold to compare", Palette.textDim).apply { visibility = View.GONE }
+        frame.addView(compareHint, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(12), dp(12))
+        })
+
+        val spinner = CircularProgressIndicator(this).apply {
+            isIndeterminate = true
+            indicatorSize = dp(20)
+            trackThickness = dp(3)
+            setIndicatorColor(Palette.accent)
+        }
+        previewBusy = FrameLayout(this).apply {
+            background = roundedBackground(withAlpha(Palette.bg, 0xCC), 16f)
+            visibility = View.GONE
+            addView(spinner, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        }
+        frame.addView(previewBusy, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(12), dp(12), 0)
+        })
+
+        // Press and hold to see the untouched frame; release to go back to the blur.
+        frame.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (canCompare()) {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        startCompare()
+                        true
+                    } else false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (comparing) {
+                        stopCompare()
+                        true
+                    } else false
+                }
+                else -> comparing
+            }
+        }
+
+        card.addView(frame, FrameLayout.LayoutParams(MATCH, WRAP))
+        return card
+    }
+
+    private fun pill(label: String, color: Int) = TextView(this).apply {
+        text = label
+        textSize = 11f
+        typeface = Typeface.DEFAULT_BOLD
+        letterSpacing = 0f
+        setTextColor(color)
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        background = roundedBackground(withAlpha(Palette.bg, 0xCC), 12f)
+    }
+
+    private fun buildResultCard(): View {
+        val card = sectionCard()
+        card.visibility = View.GONE
+        val body = cardBody(card)
+
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tick = FrameLayout(this).apply {
+            background = roundedBackground(Palette.ok, 22f)
+            addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_check)
+                    setColorFilter(Palette.onAccent)
+                },
+                FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            )
+        }
+        top.addView(tick, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+        resultName = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Palette.textDim)
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(context).apply {
+                text = "Export complete"
+                textSize = 17f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Palette.text)
+            })
+            addView(resultName)
+            addView(TextView(context).apply {
+                text = "Saved to Movies/OpenVectorBlur"
+                textSize = 12f
+                setTextColor(Palette.textDim)
+            })
+        }
+        top.addView(texts, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(14) })
+        body.addView(top)
+
+        val play = tonalButton("Play", R.drawable.ic_play).apply {
+            setOnClickListener { openSaved() }
+        }
+        val share = outlinedButton("Share", R.drawable.ic_share).apply {
+            setOnClickListener { shareSaved() }
+        }
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.addView(play, LinearLayout.LayoutParams(0, WRAP, 1f))
+        buttons.addView(share, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(10) })
+        body.addView(buttons, columnParams(16))
+        return card
+    }
+
+    private fun buildTimelineCard(): View {
+        val card = sectionCard()
+        val body = cardBody(card)
+
+        timelineLabel = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextColor(Palette.textDim)
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(sectionLabel("Timeline"), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(timelineLabel)
+        }
+        body.addView(head)
+
         timelineSlider = Slider(this).apply {
             valueFrom = 0f
             valueTo = 1f
             value = 0f
             stepSize = 0f
+            styleSlider(this)
         }
-        content.addView(timelineLabel, labelParams(top = 12.dp()))
-        content.addView(timelineSlider, sliderParams())
-
-        // Parameters
-        blurLabel = label(onSurface)
-        blurSlider = Slider(this).apply {
-            valueFrom = 0f; valueTo = 1.5f; value = 0.5f; stepSize = 0f
-        }
-        sensitivityLabel = label(onSurface)
-        sensitivitySlider = Slider(this).apply {
-            valueFrom = 0f; valueTo = 1f; value = 0.75f; stepSize = 0f
-        }
-        samplesLabel = label(onSurface)
-        samplesSlider = Slider(this).apply {
-            valueFrom = 8f; valueTo = 32f; value = 16f; stepSize = 1f
-        }
-        content.addView(blurLabel, labelParams(top = 8.dp()))
-        content.addView(blurSlider, sliderParams())
-        content.addView(sensitivityLabel, labelParams(top = 4.dp()))
-        content.addView(sensitivitySlider, sliderParams())
-        content.addView(samplesLabel, labelParams(top = 4.dp()))
-        content.addView(samplesSlider, sliderParams())
-
-        // Options (toggles with a short explanation under each)
-        overlaySwitch = SwitchCompat(this).apply {
-            text = "Overlay tracking"
-            setTextColor(onSurface)
-            isChecked = VideoBlurProcessor.overlayTracking
-        }
-        val overlayHint = TextView(this).apply {
-            text = "Keeps blurring moving things around and behind static banners, text and " +
-                "translucent GUI. Opaque overlays stay sharp; translucent ones get partial blur."
-            setTextColor(onSurfaceVariant)
-            textSize = 12f
-        }
-        fineSwitch = SwitchCompat(this).apply {
-            text = "Fine detail"
-            setTextColor(onSurface)
-            isChecked = VideoBlurProcessor.fineDetail
-        }
-        val fineHint = TextView(this).apply {
-            text = "Blurs small, fast, low-contrast detail such as asphalt, grass or gravel " +
-                "(for example in racing footage). Slower preview and export."
-            setTextColor(onSurfaceVariant)
-            textSize = 12f
-        }
-        largeSwitch = SwitchCompat(this).apply {
-            text = "Large motion"
-            setTextColor(onSurface)
-            isChecked = VideoBlurProcessor.largeMotion
-        }
-        val largeHint = TextView(this).apply {
-            text = "Re-finds objects that jump a long way between frames (for example a " +
-                "stripe crossing the screen). Slower preview and export."
-            setTextColor(onSurfaceVariant)
-            textSize = 12f
-        }
-        content.addView(overlaySwitch, labelParams(top = 16.dp()))
-        content.addView(overlayHint, labelParams(top = 2.dp()))
-        content.addView(fineSwitch, labelParams(top = 12.dp()))
-        content.addView(fineHint, labelParams(top = 2.dp()))
-        content.addView(largeSwitch, labelParams(top = 12.dp()))
-        content.addView(largeHint, labelParams(top = 2.dp()))
-
-        // Buttons
-        selectButton = MaterialButton(this).apply {
-            text = "Select Video"
-            setOnClickListener { pickVideo.launch(arrayOf("video/*")) }
-        }
-        exportButton = MaterialButton(this).apply {
-            text = "Export RSMB Video"
-            setOnClickListener { onExportClicked() }
-        }
-        progress = LinearProgressIndicator(this).apply {
-            max = 100
-            isIndeterminate = false
-            setProgressCompat(0, false)
-            visibility = View.INVISIBLE
-        }
-        content.addView(selectButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 16.dp() })
-        content.addView(exportButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 8.dp() })
-        content.addView(progress, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 12.dp() })
-
-        progressText = TextView(this).apply {
-            setTextColor(onSurface)
-            text = ""
-            visibility = View.GONE
-        }
-        content.addView(progressText, labelParams(top = 6.dp()))
-
-        logView = TextView(this).apply {
-            setTextColor(onSurfaceVariant)
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setTextIsSelectable(true)
-            setBackgroundColor(surfaceVariant)
-            setPadding(8.dp(), 8.dp(), 8.dp(), 8.dp())
-            text = "Diagnostics log will appear here."
-        }
-        content.addView(logView, labelParams(top = 12.dp()))
-
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        scroll.addView(content, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        root.addView(scroll, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-        ))
-        setContentView(root)
-
-        // Listeners
+        body.addView(timelineSlider, columnParams(4))
         timelineSlider.addOnChangeListener { _, _, fromUser ->
             updateLabels()
             if (fromUser) schedulePreview()
         }
+        return card
+    }
+
+    private fun buildLookCard(): View {
+        val card = sectionCard()
+        val body = cardBody(card)
+        body.addView(sectionLabel("LOOK"))
+
+        // Presets
+        presetGroup = ChipGroup(this).apply {
+            isSingleSelection = true
+            isSelectionRequired = false
+            chipSpacingHorizontal = dp(8)
+        }
+        val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+        for (preset in presets) {
+            val chip = Chip(this).apply {
+                id = View.generateViewId()
+                text = preset.name
+                isCheckable = true
+                isCheckedIconVisible = false
+                chipBackgroundColor = ColorStateList(states, intArrayOf(Palette.stroke, Palette.cardHi))
+                chipStrokeColor = ColorStateList(states, intArrayOf(Palette.accent, Palette.stroke))
+                chipStrokeWidth = dpf(1f)
+                setTextColor(ColorStateList(states, intArrayOf(Palette.text, Palette.textDim)))
+            }
+            chipPresets[chip.id] = preset
+            presetGroup.addView(chip)
+        }
+        presetGroup.setOnCheckedStateChangeListener { _, checkedIds ->
+            if (applyingPreset) return@setOnCheckedStateChangeListener
+            val preset = checkedIds.firstOrNull()?.let { chipPresets[it] }
+            if (preset != null) applyPreset(preset)
+        }
+        body.addView(presetGroup, columnParams(12))
+
+        // Sliders
+        blurPill = valuePill()
+        blurSlider = Slider(this).apply {
+            valueFrom = 0f; valueTo = 1.5f; value = 0.5f; stepSize = 0f
+            styleSlider(this)
+        }
+        sensitivityPill = valuePill()
+        sensitivitySlider = Slider(this).apply {
+            valueFrom = 0f; valueTo = 1f; value = 0.75f; stepSize = 0f
+            styleSlider(this)
+        }
+        samplesPill = valuePill()
+        samplesSlider = Slider(this).apply {
+            valueFrom = 8f; valueTo = 32f; value = 16f; stepSize = 1f
+            styleSlider(this)
+        }
+        body.addView(
+            paramRow("Blur Amount", "Scales the blur length, like shutter angle", blurSlider, blurPill),
+            columnParams(18)
+        )
+        body.addView(
+            paramRow("Sensitivity", "How strictly motion vectors are accepted", sensitivitySlider, sensitivityPill),
+            columnParams(14)
+        )
+        body.addView(
+            paramRow("Samples", "More is smoother but slower to render", samplesSlider, samplesPill),
+            columnParams(14)
+        )
+
         val paramListener = Slider.OnChangeListener { _, _, fromUser ->
             updateLabels()
-            if (fromUser) schedulePreview()
+            if (fromUser) {
+                // A hand-tuned value no longer matches a preset.
+                if (!applyingPreset) clearPresetSelection()
+                schedulePreview()
+            }
         }
         blurSlider.addOnChangeListener(paramListener)
         sensitivitySlider.addOnChangeListener(paramListener)
         samplesSlider.addOnChangeListener(paramListener)
+        return card
+    }
+
+    private fun buildEngineCard(): View {
+        val card = sectionCard()
+        val body = cardBody(card)
+        body.addView(sectionLabel("Motion engine"))
+
+        overlaySwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.overlayTracking }
+        fineSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fineDetail }
+        fastSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fastMotion }
+
+        body.addView(
+            optionRow(
+                "Overlay tracking",
+                "Keeps blurring moving things around and behind static banners, text and " +
+                    "translucent GUI. Opaque overlays stay sharp; translucent ones get partial blur.",
+                overlaySwitch
+            ),
+            columnParams(14)
+        )
+        body.addView(divider(), dividerParams())
+        body.addView(
+            optionRow(
+                "Fine detail",
+                "Blurs small, fast, low-contrast detail such as asphalt, grass or gravel " +
+                    "(for example in racing footage). Slower preview and export.",
+                fineSwitch
+            ),
+            columnParams(0)
+        )
+        body.addView(divider(), dividerParams())
+        body.addView(
+            optionRow(
+                "Fast motion",
+                "Blurs very fast motion such as the ground rushing past when moving forward or " +
+                    "zooming (radial blur) and hard pans, which would otherwise stay sharp.",
+                fastSwitch
+            ),
+            columnParams(0)
+        )
+
         overlaySwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.overlayTracking = checked
             schedulePreview(immediate = true)
@@ -311,27 +605,284 @@ class MainActivity : AppCompatActivity() {
             VideoBlurProcessor.fineDetail = checked
             schedulePreview(immediate = true)
         }
-        largeSwitch.setOnCheckedChangeListener { _, checked ->
-            VideoBlurProcessor.largeMotion = checked
+        fastSwitch.setOnCheckedChangeListener { _, checked ->
+            VideoBlurProcessor.fastMotion = checked
             schedulePreview(immediate = true)
         }
+        return card
     }
 
-    private fun label(color: Int) = TextView(this).apply { setTextColor(color) }
+    private fun buildScreenCard(): View {
+        val card = sectionCard()
+        val prefs = getPreferences(MODE_PRIVATE)
+        val toggle = MaterialSwitch(this).apply { isChecked = prefs.getBoolean("keep_screen_on", false) }
+        root.keepScreenOn = toggle.isChecked
+        toggle.setOnCheckedChangeListener { _, checked ->
+            root.keepScreenOn = checked
+            prefs.edit().putBoolean("keep_screen_on", checked).apply()
+        }
+        cardBody(card).addView(
+            optionRow(
+                "Keep screen on",
+                "Stops the screen from sleeping while this app is open, for example during a long export.",
+                toggle
+            )
+        )
+        return card
+    }
 
-    private fun labelParams(top: Int) = LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-    ).apply { topMargin = top }
+    private fun buildDiagnosticsCard(): View {
+        val card = sectionCard()
+        val body = cardBody(card)
 
-    private fun sliderParams() = LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-    )
+        val copy = ImageView(this).apply {
+            setImageResource(R.drawable.ic_copy)
+            setColorFilter(Palette.textDim)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            contentDescription = "Copy log"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { copyLog() }
+        }
+        logChevron = ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron_down)
+            setColorFilter(Palette.textDim)
+            contentDescription = "Expand diagnostics"
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { setLogExpanded(!logExpanded) }
+            addView(sectionLabel("Diagnostics"), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(copy, LinearLayout.LayoutParams(dp(40), dp(40)))
+            addView(logChevron, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginStart = dp(4) })
+        }
+        body.addView(head)
+
+        logView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextColor(Palette.textDim)
+            setTextIsSelectable(true)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBackground(Palette.well, 14f, Palette.stroke, 1)
+            text = "Diagnostics log will appear here."
+        }
+        logBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(logView, columnParams(12))
+        }
+        body.addView(logBody)
+        return card
+    }
+
+    private fun buildBottomBar(): View {
+        val wrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrapper.addView(View(this).apply { setBackgroundColor(Palette.stroke) }, LinearLayout.LayoutParams(MATCH, dp(1)))
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.card)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        wrapper.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        // Idle: Select / Change + Export
+        selectButton = outlinedButton("Select", R.drawable.ic_video).apply {
+            setOnClickListener { pickVideo.launch(arrayOf("video/*")) }
+        }
+        exportButton = GradientButton(this).apply {
+            set("Export", R.drawable.ic_export)
+            setOnClickListener { onExportClicked() }
+        }
+        actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(selectButton, LinearLayout.LayoutParams(WRAP, dp(56)))
+            addView(exportButton, LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginStart = dp(12) })
+        }
+        bar.addView(actionRow)
+
+        // Exporting: percentage, status line, cancel and a progress bar
+        percentText = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 26f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Palette.text)
+            text = "0%"
+        }
+        statusText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Palette.textDim)
+            maxLines = 2
+        }
+        cancelButton = outlinedButton("Cancel", R.drawable.ic_close, Palette.danger).apply {
+            minHeight = dp(44)
+            setOnClickListener {
+                isEnabled = false
+                statusText.text = "Cancelling…"
+                exportJob?.cancel()
+            }
+        }
+        progress = LinearProgressIndicator(this).apply {
+            max = 100
+            isIndeterminate = false
+            trackThickness = dp(8)
+            trackCornerRadius = dp(4)
+            setIndicatorColor(Palette.accent)
+            trackColor = Palette.cardHi
+            setProgressCompat(0, false)
+        }
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(percentText, LinearLayout.LayoutParams(WRAP, WRAP))
+            addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+                marginStart = dp(14)
+                marginEnd = dp(10)
+            })
+            addView(cancelButton, LinearLayout.LayoutParams(WRAP, dp(44)))
+        }
+        exportPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(statusRow)
+            addView(progress, columnParams(12))
+        }
+        bar.addView(exportPanel)
+
+        bottomBar = wrapper
+        return wrapper
+    }
+
+    // ---- small builders ---------------------------------------------------------------
+
+    private fun cardBody(card: ViewGroup): LinearLayout {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(18))
+        }
+        card.addView(body, ViewGroup.LayoutParams(MATCH, WRAP))
+        return body
+    }
+
+    private fun sectionLabel(label: String) = TextView(this).apply {
+        text = label
+        textSize = 14f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(Palette.text)
+    }
+
+    private fun valuePill() = TextView(this).apply {
+        typeface = Typeface.MONOSPACE
+        textSize = 13f
+        setTextColor(Palette.text)
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        background = roundedBackground(Palette.cardHi, 8f)
+    }
+
+    private fun styleSlider(slider: Slider) {
+        slider.labelBehavior = LabelFormatter.LABEL_GONE
+        slider.trackHeight = dp(6)
+        slider.thumbRadius = dp(11)
+        slider.trackActiveTintList = ColorStateList.valueOf(Palette.accent)
+        slider.trackInactiveTintList = ColorStateList.valueOf(Palette.cardHi)
+        slider.thumbTintList = ColorStateList.valueOf(Palette.text)
+        slider.haloTintList = ColorStateList.valueOf(withAlpha(Palette.accent, 0x30))
+    }
+
+    private fun paramRow(title: String, description: String, slider: Slider, pill: TextView): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(TextView(context).apply {
+                    text = title
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Palette.text)
+                }, LinearLayout.LayoutParams(0, WRAP, 1f))
+                addView(pill)
+            })
+            addView(TextView(context).apply {
+                text = description
+                textSize = 12f
+                setTextColor(Palette.textDim)
+            }, columnParams(2))
+            addView(slider, columnParams(2))
+        }
+
+    private fun optionRow(title: String, hint: String, toggle: MaterialSwitch): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { if (toggle.isEnabled) toggle.toggle() }
+            val texts = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(context).apply {
+                    text = title
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Palette.text)
+                })
+                addView(TextView(context).apply {
+                    text = hint
+                    textSize = 12f
+                    setTextColor(Palette.textDim)
+                }, columnParams(2))
+            }
+            addView(texts, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(12) })
+            addView(toggle, LinearLayout.LayoutParams(WRAP, WRAP))
+        }
+
+    private fun divider() = View(this).apply { setBackgroundColor(Palette.stroke) }
+
+    private fun dividerParams() = LinearLayout.LayoutParams(MATCH, dp(1)).apply {
+        topMargin = dp(14)
+        bottomMargin = dp(14)
+    }
+
+    private fun styledButton(label: String, @DrawableRes icon: Int, tint: Int, style: Int): MaterialButton =
+        MaterialButton(this, null, style).apply {
+            text = label
+            setTextColor(tint)
+            this.icon = ContextCompat.getDrawable(context, icon)
+            iconTint = ColorStateList.valueOf(tint)
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            iconPadding = dp(8)
+            cornerRadius = dp(18)
+            insetTop = 0
+            insetBottom = 0
+            minHeight = dp(56)
+            isAllCaps = false
+        }
+
+    private fun outlinedButton(label: String, @DrawableRes icon: Int, tint: Int = Palette.text): MaterialButton =
+        styledButton(label, icon, tint, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            strokeColor = ColorStateList.valueOf(if (tint == Palette.text) Palette.stroke else withAlpha(tint, 0x90))
+            strokeWidth = dp(1)
+        }
+
+    private fun tonalButton(label: String, @DrawableRes icon: Int): MaterialButton =
+        styledButton(label, icon, Palette.text, com.google.android.material.R.attr.materialButtonStyle).apply {
+            backgroundTintList = ColorStateList.valueOf(Palette.stroke)
+        }
+
+    // ---- labels + state ----------------------------------------------------------------
 
     private fun updateLabels() {
-        timelineLabel.text = "Timeline: ${formatTime(timelineSlider.value.toLong())} / ${formatTime(durationMs)}"
-        blurLabel.text = "Blur Amount: %.2f".format(Locale.US, blurSlider.value)
-        sensitivityLabel.text = "Sensitivity: %.2f".format(Locale.US, sensitivitySlider.value)
-        samplesLabel.text = "Samples: ${samplesSlider.value.roundToInt()}"
+        val position = timelineSlider.value.toLong()
+        timelineLabel.text = "${formatTime(position)} / ${formatTime(durationMs)}"
+        timecodePill.text = formatTime(position)
+        blurPill.text = "%.2f".format(Locale.US, blurSlider.value)
+        sensitivityPill.text = "%.2f".format(Locale.US, sensitivitySlider.value)
+        samplesPill.text = samplesSlider.value.roundToInt().toString()
     }
 
     private fun formatTime(ms: Long): String {
@@ -340,21 +891,39 @@ class MainActivity : AppCompatActivity() {
         return "%d:%02d.%03d".format(Locale.US, totalSec / 60, totalSec % 60, millis)
     }
 
-    private fun setControlsEnabled(hasVideo: Boolean) {
-        val enabled = hasVideo && !exporting
-        timelineSlider.isEnabled = enabled
-        blurSlider.isEnabled = !exporting
-        sensitivitySlider.isEnabled = !exporting
-        samplesSlider.isEnabled = !exporting
-        overlaySwitch.isEnabled = !exporting
-        fineSwitch.isEnabled = !exporting
-        largeSwitch.isEnabled = !exporting
-        selectButton.isEnabled = !exporting
-        exportButton.isEnabled = enabled
+    /** Applies enabled/visible state for "no video", "ready" and "exporting". */
+    private fun renderState() {
+        val hasVideo = videoUri != null
+        val free = !exporting
+
+        emptyState.visibility = if (hasVideo) View.GONE else View.VISIBLE
+        previewImage.visibility = if (hasVideo) View.VISIBLE else View.GONE
+        badge.visibility = if (hasVideo) View.VISIBLE else View.GONE
+        timecodePill.visibility = if (hasVideo) View.VISIBLE else View.GONE
+        compareHint.visibility = if (hasVideo && free && !compareHintDone) View.VISIBLE else View.GONE
+
+        timelineSlider.isEnabled = hasVideo && free
+        blurSlider.isEnabled = free
+        sensitivitySlider.isEnabled = free
+        samplesSlider.isEnabled = free
+        for (i in 0 until presetGroup.childCount) presetGroup.getChildAt(i).isEnabled = free
+        overlaySwitch.isEnabled = free
+        fineSwitch.isEnabled = free
+        fastSwitch.isEnabled = free
+
+        selectButton.text = if (hasVideo) "Change" else "Select"
+        selectButton.isEnabled = free
+        exportButton.isEnabled = hasVideo && free
+        actionRow.visibility = if (free) View.VISIBLE else View.GONE
+        exportPanel.visibility = if (free) View.GONE else View.VISIBLE
     }
 
     private fun snack(message: String) {
-        Snackbar.make(root, message, Snackbar.LENGTH_LONG).show()
+        Snackbar.make(root, message, Snackbar.LENGTH_LONG)
+            .setAnchorView(bottomBar)
+            .setBackgroundTint(Palette.cardHi)
+            .setTextColor(Palette.text)
+            .show()
     }
 
     /** Thread-safe: VideoBlurProcessor calls onLog from its worker thread. */
@@ -364,6 +933,40 @@ class MainActivity : AppCompatActivity() {
             if (logBuffer.length > 30_000) logBuffer.delete(0, logBuffer.length - 24_000)
             logView.text = logBuffer
         }
+    }
+
+    private fun setLogExpanded(expanded: Boolean) {
+        logExpanded = expanded
+        TransitionManager.beginDelayedTransition(diagnosticsCard as ViewGroup, AutoTransition())
+        logBody.visibility = if (expanded) View.VISIBLE else View.GONE
+        logChevron.animate().rotation(if (expanded) 180f else 0f).setDuration(200L).start()
+    }
+
+    private fun copyLog() {
+        val text = if (logBuffer.isEmpty()) "(empty)" else logBuffer.toString()
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("OpenVectorBlur log", text))
+        snack("Log copied")
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Presets
+    // ------------------------------------------------------------------------------------
+
+    private fun applyPreset(preset: Preset) {
+        applyingPreset = true
+        blurSlider.value = preset.blur
+        sensitivitySlider.value = preset.sensitivity
+        samplesSlider.value = preset.samples.toFloat()
+        applyingPreset = false
+        updateLabels()
+        schedulePreview(immediate = true)
+    }
+
+    private fun clearPresetSelection() {
+        applyingPreset = true
+        presetGroup.clearCheck()
+        applyingPreset = false
     }
 
     // ------------------------------------------------------------------------------------
@@ -385,9 +988,21 @@ class MainActivity : AppCompatActivity() {
             timelineSlider.valueFrom = 0f
             timelineSlider.valueTo = duration.toFloat().coerceAtLeast(1f)
             timelineSlider.value = 0f
-            previewHint.visibility = View.GONE
-            setControlsEnabled(true)
+
+            // Start fresh: no stale frames or result from the previous clip.
+            comparing = false
+            originalJob?.cancel()
+            blurredBitmap = null
+            blurredAtMs = -1L
+            originalBitmap = null
+            originalAtMs = -1L
+            savedVideo = null
+            resultCard.visibility = View.GONE
+            previewImage.setImageDrawable(null)
+
+            renderState()
             updateLabels()
+            refreshPreviewImage()
             schedulePreview(immediate = true)
         }
     }
@@ -404,30 +1019,114 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncEngineFlags() {
+        VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
+        VideoBlurProcessor.fineDetail = fineSwitch.isChecked
+        VideoBlurProcessor.fastMotion = fastSwitch.isChecked
+    }
+
     private fun schedulePreview(immediate: Boolean = false) {
         val uri = videoUri ?: return
         val position = timelineSlider.value.toLong()
         val blur = blurSlider.value
         val sensitivity = sensitivitySlider.value
         val samples = samplesSlider.value.roundToInt()
-        VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
-        VideoBlurProcessor.fineDetail = fineSwitch.isChecked
-        VideoBlurProcessor.largeMotion = largeSwitch.isChecked
+        syncEngineFlags()
 
+        // The token lets a newer request own the spinner when an older one is cancelled.
+        val token = ++previewToken
+        previewBusy.visibility = View.VISIBLE
         previewJob?.cancel()
         previewJob = lifecycleScope.launch {
-            if (!immediate) delay(150) // debounce while scrubbing
             try {
+                if (!immediate) delay(150) // debounce while scrubbing
                 val bmp = VideoBlurProcessor.renderSinglePreviewFrame(
                     this@MainActivity, uri, position, blur, sensitivity, samples,
                     onLog = { line -> appendLog(line) }
                 )
-                preview.setImageBitmap(bmp)
+                blurredBitmap = bmp
+                blurredAtMs = position
+                refreshPreviewImage()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 snack("Preview failed: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                if (token == previewToken) previewBusy.visibility = View.GONE
             }
+        }
+    }
+
+    /** Shows the blurred frame, or the untouched one while the user holds the preview. */
+    private fun refreshPreviewImage() {
+        if (exporting) {
+            badge.text = "Live export"
+            badge.setTextColor(Palette.accent)
+            return // frames are pushed by processVideo's onFramePreview
+        }
+        val showOriginal = comparing && originalBitmap != null && originalAtMs == blurredAtMs
+        previewImage.setImageBitmap(if (showOriginal) originalBitmap else blurredBitmap)
+        badge.text = if (showOriginal) "Original" else "Blurred"
+        badge.setTextColor(if (showOriginal) Palette.accent else Palette.accent)
+    }
+
+    // ---- hold to compare ---------------------------------------------------------------
+
+    private fun canCompare() = videoUri != null && !exporting && blurredBitmap != null
+
+    private fun startCompare() {
+        comparing = true
+        previewImage.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (!compareHintDone) {
+            compareHintDone = true
+            compareHint.visibility = View.GONE
+        }
+        val uri = videoUri ?: return
+        val at = blurredAtMs
+        if (originalBitmap == null || originalAtMs != at) {
+            originalJob?.cancel()
+            originalJob = lifecycleScope.launch {
+                val bmp = withContext(Dispatchers.IO) { loadOriginalFrame(uri, at) }
+                if (bmp != null) {
+                    originalBitmap = bmp
+                    originalAtMs = at
+                }
+                if (comparing) refreshPreviewImage()
+            }
+        }
+        refreshPreviewImage()
+    }
+
+    private fun stopCompare() {
+        comparing = false
+        refreshPreviewImage()
+    }
+
+    /** The source frame at [ms], shrunk to at most 1280 px on its long edge. Null if it can't be read. */
+    private fun loadOriginalFrame(uri: Uri, ms: Long): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(this, uri)
+            val frame = retriever.getFrameAtTime(ms * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                ?: return null
+            val longEdge = max(frame.width, frame.height)
+            if (longEdge <= 1280) {
+                frame
+            } else {
+                val scale = 1280f / longEdge
+                Bitmap.createScaledBitmap(
+                    frame,
+                    (frame.width * scale).roundToInt().coerceAtLeast(1),
+                    (frame.height * scale).roundToInt().coerceAtLeast(1),
+                    true
+                ).also { if (it !== frame) frame.recycle() }
+            }
+        } catch (e: Exception) {
+            null
+        } catch (e: OutOfMemoryError) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
@@ -452,59 +1151,108 @@ class MainActivity : AppCompatActivity() {
         val blur = blurSlider.value
         val sensitivity = sensitivitySlider.value
         val samples = samplesSlider.value.roundToInt()
-        VideoBlurProcessor.overlayTracking = overlaySwitch.isChecked
-        VideoBlurProcessor.fineDetail = fineSwitch.isChecked
-        VideoBlurProcessor.largeMotion = largeSwitch.isChecked
+        syncEngineFlags()
 
         previewJob?.cancel()
+        previewToken++
+        previewBusy.visibility = View.GONE
+        comparing = false
+        exportButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+
+        TransitionManager.beginDelayedTransition(bottomBar, AutoTransition())
         exporting = true
-        setControlsEnabled(true)
-        progress.visibility = View.VISIBLE
+        renderState()
+        refreshPreviewImage()
+        resultCard.visibility = View.GONE
+        cancelButton.isEnabled = true
         progress.setProgressCompat(0, false)
-        progressText.visibility = View.VISIBLE
-        progressText.text = "Starting export..."
+        percentText.text = "0%"
+        statusText.text = "Starting export…"
         logBuffer.setLength(0)
         logView.text = ""
 
-        lifecycleScope.launch {
+        exportJob = lifecycleScope.launch {
             val temp = File(cacheDir, "rsmb_export_${System.currentTimeMillis()}.mp4")
+            var cancelled = false
             try {
                 VideoBlurProcessor.processVideo(
                     this@MainActivity, uri, temp, blur, sensitivity, samples,
                     onProgress = { percent, status ->
                         runOnUiThread {
-                            progress.setProgressCompat(percent.coerceIn(0, 100), true)
-                            progressText.text = status
+                            val p = percent.coerceIn(0, 100)
+                            progress.setProgressCompat(p, true)
+                            percentText.text = "$p%"
+                            statusText.text = status
                         }
                     },
                     onFramePreview = { bmp ->
                         // Live frame straight from the shader; the bitmap is ours to keep.
-                        runOnUiThread { preview.setImageBitmap(bmp) }
+                        runOnUiThread { previewImage.setImageBitmap(bmp) }
                     },
                     onLog = { line -> appendLog(line) }
                 )
                 val saved = withContext(Dispatchers.IO) { saveToGallery(temp) }
                 progress.setProgressCompat(100, true)
-                snack("Saved to Movies/OpenVectorBlur: $saved")
+                percentText.text = "100%"
+                showResult(saved)
             } catch (e: CancellationException) {
+                cancelled = true
                 throw e
             } catch (e: Exception) {
                 // The processor already logged the failing step + full stack trace via onLog.
                 Log.e("OpenVectorBlur", "Export failed", e)
-                progressText.text = "Export failed: ${e.message ?: e.javaClass.simpleName}"
-                snack("Export failed: ${e.message ?: e.javaClass.simpleName} (see log below)")
+                snack("Export failed: ${e.message ?: e.javaClass.simpleName} (see diagnostics)")
+                setLogExpanded(true)
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             } finally {
-                withContext(Dispatchers.IO) { runCatching { temp.delete() } }
-                exporting = false
-                progress.visibility = View.INVISIBLE
-                setControlsEnabled(videoUri != null)
+                // The whole cleanup must be NonCancellable. Returning from a withContext that switches
+                // dispatcher inside a cancelled job throws again and would skip the UI reset below.
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) { runCatching { temp.delete() } }
+                    TransitionManager.beginDelayedTransition(bottomBar, AutoTransition())
+                    exporting = false
+                    exportJob = null
+                    renderState()
+                    refreshPreviewImage()
+                    if (cancelled && !isDestroyed) snack("Export cancelled")
+                }
             }
         }
     }
 
-    /** Inserts the MP4 into MediaStore.Video (Movies/OpenVectorBlur) and returns its display name. */
+    private fun showResult(saved: SavedVideo) {
+        savedVideo = saved
+        resultName.text = saved.name
+        resultCard.alpha = 0f
+        resultCard.visibility = View.VISIBLE
+        resultCard.animate().alpha(1f).setDuration(300L).start()
+        scroll.post { scroll.smoothScrollTo(0, 0) }
+    }
+
+    private fun openSaved() {
+        val video = savedVideo ?: return
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(video.uri, "video/mp4")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            snack("No app found to play this video.")
+        }
+    }
+
+    private fun shareSaved() {
+        val video = savedVideo ?: return
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("video/mp4")
+            .putExtra(Intent.EXTRA_STREAM, video.uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        startActivity(Intent.createChooser(send, "Share video"))
+    }
+
+    /** Inserts the MP4 into MediaStore.Video (Movies/OpenVectorBlur) and returns its name and Uri. */
     @Suppress("DEPRECATION")
-    private fun saveToGallery(source: File): String {
+    private fun saveToGallery(source: File): SavedVideo {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val displayName = "OpenVectorBlur_$stamp.mp4"
         val resolver = contentResolver
@@ -514,6 +1262,7 @@ class MainActivity : AppCompatActivity() {
             put(MediaStore.Video.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
         }
 
+        val savedUri: Uri
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             values.put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/OpenVectorBlur")
             values.put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -530,6 +1279,7 @@ class MainActivity : AppCompatActivity() {
                 runCatching { resolver.delete(item, null, null) }
                 throw e
             }
+            savedUri = item
         } else {
             val dir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
@@ -539,9 +1289,9 @@ class MainActivity : AppCompatActivity() {
             val target = File(dir, displayName)
             source.copyTo(target, overwrite = true)
             values.put(MediaStore.Video.Media.DATA, target.absolutePath)
-            resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            savedUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("MediaStore insert failed")
         }
-        return displayName
+        return SavedVideo(displayName, savedUri)
     }
 }

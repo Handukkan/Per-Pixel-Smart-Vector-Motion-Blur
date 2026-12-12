@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- OpenVectorBlur: neutral graphite, one off-white accent. -->
+    <style name="Theme.OpenVectorBlur" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#E4E6EA</item>
+        <item name="colorOnPrimary">#0E0F11</item>
+        <item name="colorPrimaryContainer">#2C2F34</item>
+        <item name="colorOnPrimaryContainer">#ECEDEF</item>
+        <item name="colorSecondary">#B9BDC4</item>
+        <item name="colorOnSecondary">#111214</item>
+        <item name="colorSurface">#0E0F11</item>
+        <item name="colorOnSurface">#ECEDEF</item>
+        <item name="colorSurfaceVariant">#202226</item>
+        <item name="colorOnSurfaceVariant">#8E939B</item>
+        <item name="colorOutline">#2C2F34</item>
+        <item name="colorOutlineVariant">#2C2F34</item>
+        <item name="android:colorBackground">#0E0F11</item>
+        <item name="android:windowBackground">#0E0F11</item>
+        <item name="android:statusBarColor">#0E0F11</item>
+        <item name="android:navigationBarColor">#0E0F11</item>
+    </style>
+
+</resources>
