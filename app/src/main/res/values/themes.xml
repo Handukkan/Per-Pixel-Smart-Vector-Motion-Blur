@@ -1,1 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
 
+    <!-- OpenVectorBlur dark palette: near-black ink, violet -> cyan accent (the "motion trail"). -->
+    <style name="Theme.OpenVectorBlur" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#8B6CFF</item>
+        <item name="colorOnPrimary">#0A0C10</item>
+        <item name="colorPrimaryContainer">#2A2160</item>
+        <item name="colorOnPrimaryContainer">#E6DEFF</item>
+        <item name="colorSecondary">#22D3EE</item>
+        <item name="colorOnSecondary">#00252B</item>
+        <item name="colorSurface">#0A0C10</item>
+        <item name="colorOnSurface">#EEF1F7</item>
+        <item name="colorSurfaceVariant">#1A1E28</item>
+        <item name="colorOnSurfaceVariant">#9AA3B5</item>
+        <item name="colorOutline">#2B3140</item>
+        <item name="colorOutlineVariant">#262B38</item>
+        <item name="android:colorBackground">#0A0C10</item>
+        <item name="android:windowBackground">#0A0C10</item>
+        <item name="android:statusBarColor">#0A0C10</item>
+        <item name="android:navigationBarColor">#12151C</item>
+    </style>
+
+</resources>
