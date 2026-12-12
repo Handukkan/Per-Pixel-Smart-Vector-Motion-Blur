@@ -9,6 +9,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.color.MaterialColors
+import com.hikkiv.openvectorblur.R
 import kotlin.math.roundToInt
 
 class CreditsActivity : AppCompatActivity() {
@@ -16,7 +17,7 @@ class CreditsActivity : AppCompatActivity() {
     private fun Int.dp(): Int = (this * resources.displayMetrics.density).roundToInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        setTheme(com.google.android.material.R.style.Theme_Material3_Dark_NoActionBar)
+        setTheme(R.style.Theme_OpenVectorBlur)
         super.onCreate(savedInstanceState)
 
         val surface = MaterialColors.getColor(
