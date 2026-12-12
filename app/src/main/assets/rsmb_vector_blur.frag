@@ -5,9 +5,12 @@ in vec2 vUv;
 out vec4 fragColor;
 
 uniform sampler2D uCurrentFrame;
-uniform sampler2D uMotionVectors;
+uniform sampler2D uMotionVectors;   // fwd.xy, back.xy in flow texels
+uniform sampler2D uTileMax;         // per-tile longest vectors (see rsmb_tilemax.frag)
 uniform float uBlurAmount;
-uniform int uSamples;
+uniform int   uSamples;             // taps per side
+uniform int   uTileSize;            // tile edge in flow texels
+uniform vec4  uDominant;            // median fwd.xy / back.xy of the whole frame (flow texels)
 
 // Sign for the backward trace.
 //  +1.0 : .ba is a conventional backward flow (current -> previous frame),
@@ -16,28 +19,61 @@ uniform int uSamples;
 // If forward-only and backward-only smears go the SAME way, flip this.
 const float BACK_SIGN = 1.0;
 
-// How strictly a tap must move like the center pixel to contribute.
-// 1.0 = lenient (old behaviour). Higher values keep static objects and
-// differently-moving neighbours from bleeding into fast pixels.
-const float SPEED_SELECTIVITY = 2.5;
+// ---------------------------------------------------------------------------
+// Reconstruction-filter motion blur (idea after McGuire et al., "A Reconstruction
+// Filter for Plausible Motion Blur"), adapted to forward + backward vectors.
+//
+// Every pixel Y leaves a trail: the positions Y + back*s .. Y + fwd*s over the
+// shutter. A pixel spends 1 / (trail length) of the shutter on each point of its
+// trail, and that is exactly the weight it gets when it is picked up as a tap:
+//   * taps on the neighbourhood-maximum line  : pixels whose trail covers X
+//     (a fast object smearing over the still background beside it)
+//   * taps on X's own line                    : the layers X's own trail lets
+//     through (background showing through a moving object's soft edge, and
+//     plain blur for pixels of the same layer)
+// The part of the shutter nothing else covers is X's own colour, so a pixel that
+// no trail reaches stays exactly as it is.
+// ---------------------------------------------------------------------------
 
-// A tap that is (almost) static while the center pixel is clearly moving is most
-// likely a sharp GUI / overlay pixel. Letting it in smears the GUI colour into
-// the background (halo), so such taps are strongly down-weighted.
-const float STATIC_TAP_PX      = 0.75;   // tap speed below this = "static"
-const float MOVING_CENTER_PX   = 3.0;    // center speed above this = "moving"
-const float STATIC_TAP_PENALTY = 0.15;   // weight multiplier for those taps
+// Without depth, motion relative to the dominant (camera) motion is the stand-in:
+// whatever moves differently from the picture as a whole is in front of it. That is
+// right for a moving object in front of a still background, for a still HUD over a
+// panning background and for a character the camera follows. The soft compare range
+// grows with the difference, so similar motion counts as one layer.
+const float DEPTH_SOFT_REL = 0.25;
+const float DEPTH_SOFT_ABS = 1.0;
 
-float staticTapFactor(float tapSpeed, float centerSpeed) {
-    float tapStatic  = 1.0 - smoothstep(0.5 * STATIC_TAP_PX, STATIC_TAP_PX, tapSpeed);
-    float ctrMoving  = smoothstep(0.5 * MOVING_CENTER_PX, MOVING_CENTER_PX, centerSpeed);
-    return mix(1.0, STATIC_TAP_PENALTY, tapStatic * ctrMoving);
+// A tap must lie on the other pixel's trail: allowed distance from the trail
+// line is TRAIL_TOL_ABS + TRAIL_TOL_REL * distance (about 11 degrees).
+const float TRAIL_TOL_ABS = 1.0;
+const float TRAIL_TOL_REL = 0.2;
+
+float cylinder(float dist, float len) {
+    return len > 1e-4 ? 1.0 - smoothstep(0.95 * len, 1.05 * len, dist) : 0.0;
+}
+
+// How far a pixel with trails (tf, tb) smears toward the point at offset e from
+// it. Returns (length of the trail that points there, direction weight 0..1,
+// total path length of the pixel). Only the trail pointing toward e counts, and
+// only if e is close to that trail's line.
+vec3 trailToward(vec2 e, vec2 tf, vec2 tb) {
+    float dist = length(e);
+    float lf = length(tf);
+    float lb = length(tb);
+    float af = (lf > 0.05 && dist > 1e-3) ? dot(e, tf) / (dist * lf) : -1.0;
+    float ab = (lb > 0.05 && dist > 1e-3) ? dot(e, tb) / (dist * lb) : -1.0;
+    float a   = af >= ab ? af : ab;
+    float len = af >= ab ? lf : lb;
+    if (a <= 0.0) return vec3(0.0);
+    float perp = dist * sqrt(max(1.0 - a * a, 0.0));
+    float tol  = TRAIL_TOL_ABS + TRAIL_TOL_REL * dist;
+    return vec3(len, 1.0 - smoothstep(0.5 * tol, tol, perp), lf + lb);
 }
 
 // Unfiltered vector fetch: LINEAR filtering would blend foreground and
 // background vectors at edges and invent in-between motions.
-vec4 fetchVec(vec2 uv, vec2 flowSize) {
-    ivec2 p = clamp(ivec2(uv * flowSize), ivec2(0), ivec2(flowSize) - ivec2(1));
+vec4 fetchVec(vec2 framePx, vec2 flowScale, vec2 flowSize) {
+    ivec2 p = clamp(ivec2(framePx / flowScale), ivec2(0), ivec2(flowSize) - ivec2(1));
     return texelFetch(uMotionVectors, p, 0);
 }
 
@@ -46,68 +82,127 @@ void main() {
 
     vec2 frameSize = vec2(textureSize(uCurrentFrame, 0));
     vec2 flowSize  = vec2(textureSize(uMotionVectors, 0));
+    vec2 flowScale = frameSize / flowSize;     // flow may be smaller than the frame
+    vec2 xPx       = vUv * frameSize;          // this pixel, in frame pixels
 
-    // Flow may be computed at a lower resolution than the frame.
-    // Displacements are in flow pixels, so rescale to frame pixels.
-    vec2 flowScale = frameSize / flowSize;
-    vec2 pxToUv    = 1.0 / frameSize;
+    // Shutter: 0.5 * amount per side (amount 1.0 = 360 degrees, 0.5 = 180).
+    float k = uBlurAmount * 0.5;
 
-    vec4 vecData = fetchVec(vUv, flowSize);
+    // Longest vectors in the 3x3 tile neighbourhood.
+    ivec2 tile   = ivec2(vUv * flowSize) / uTileSize;
+    ivec2 tileSz = textureSize(uTileMax, 0);
+    vec2 nmF = vec2(0.0);
+    vec2 nmB = vec2(0.0);
+    float nmF2 = 0.0;
+    float nmB2 = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 t = clamp(tile + ivec2(dx, dy), ivec2(0), tileSz - ivec2(1));
+            vec4 v = texelFetch(uTileMax, t, 0);
+            float f2 = dot(v.rg, v.rg);
+            float b2 = dot(v.ba, v.ba);
+            if (f2 > nmF2) { nmF2 = f2; nmF = v.rg; }
+            if (b2 > nmB2) { nmB2 = b2; nmB = v.ba; }
+        }
+    }
+    nmF *= flowScale;
+    nmB *= flowScale * BACK_SIGN;
 
-    vec2 centerFwdPx  = vecData.rg * flowScale;   // frame pixels
-    vec2 centerBackPx = vecData.ba * flowScale;
-
-    vec2 vFwd  = centerFwdPx  * pxToUv * uBlurAmount * 0.5;  // UV
-    vec2 vBack = centerBackPx * pxToUv * uBlurAmount * 0.5;
-
-    // Soft fade instead of a hard on/off cutoff, so there is no visible
-    // boundary between blurred and unblurred regions.
-    float blurPx = max(length(centerFwdPx), length(centerBackPx)) * uBlurAmount * 0.5;
-    float fade   = smoothstep(0.25, 1.0, blurPx);
-
+    float reach = max(length(nmF), length(nmB)) * k;   // longest trail near here
+    float fade  = smoothstep(0.25, 1.0, reach);
     if (fade <= 0.0 || uSamples <= 0) {
         fragColor = centerColor;
         return;
     }
 
-    float centerSpeedF = length(centerFwdPx);
-    float centerSpeedB = length(centerBackPx);
+    // This pixel's own motion (frame px per frame, unscaled).
+    vec4 own = fetchVec(xPx, flowScale, flowSize);
+    vec2 xF = own.rg * flowScale;
+    vec2 xB = own.ba * flowScale * BACK_SIGN;
+    vec2 domF = uDominant.xy * flowScale;
+    vec2 domB = uDominant.zw * flowScale * BACK_SIGN;
+    float devX = max(length(xF - domF), length(xB - domB));
+
+    // Sample lines (frame px). Taps on the neighbourhood-maximum line find what
+    // smears over this pixel; taps on this pixel's own line find what its own
+    // blur lets through. A side where the pixel itself barely moves puts all of
+    // its taps on the neighbourhood line.
+    vec2 lineNF = nmF * k;
+    vec2 lineNB = nmB * k;
+    vec2 lineOF = xF * k;
+    vec2 lineOB = xB * k;
+    bool ownF = length(lineOF) > 0.5;
+    bool ownB = length(lineOB) > 0.5;
 
     // Per-pixel jitter (interleaved gradient noise): turns visible ghost
     // copies into fine noise, which reads as real motion blur.
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
                          vec2(0.06711056, 0.00583715))));
 
-    vec4 accum = centerColor;
-    float totalWeight = 1.0;
-    float invSamples = 1.0 / float(uSamples);
+    float invN = 1.0 / float(uSamples);
+    vec4  accum = vec4(0.0);
+    float sumW  = 0.0;
+    float lost  = 0.0;   // own-trail weight that fell on pixels in front of X
 
-    for (int i = 0; i < uSamples; i++) {
-        float t = (float(i) + jitter) * invSamples;
+    for (int i = 0; i < 2 * uSamples; i++) {
+        bool  fwdSide = i < uSamples;
+        int   j       = fwdSide ? i : i - uSamples;
+        float t       = (float(j) + jitter) * invN;
+        bool  sideOwn = fwdSide ? ownF : ownB;
+        bool  isOwn   = sideOwn && ((j & 1) == 1);
 
-        // Forward
-        vec2 uvF = vUv + vFwd * t;
-        if (uvF.x >= 0.0 && uvF.x <= 1.0 && uvF.y >= 0.0 && uvF.y <= 1.0) {
-            vec2 sPx = fetchVec(uvF, flowSize).rg * flowScale;
-            // Speed similarity, normalized by the center speed so it behaves
-            // the same for a 2px move and a 60px move.
-            float w = exp(-SPEED_SELECTIVITY * abs(length(sPx) - centerSpeedF) / (centerSpeedF + 1.0));
-            w *= staticTapFactor(length(sPx), centerSpeedF);
-            accum += texture(uCurrentFrame, uvF) * w;
-            totalWeight += w;
+        vec2 line = isOwn ? (fwdSide ? lineOF : lineOB)
+                          : (fwdSide ? lineNF : lineNB);
+        vec2 d = line * t;
+        float dist = length(d);
+        if (dist < 0.25) continue;
+
+        // Distance one tap stands for along its line (each line holds every
+        // second tap, or all of them when this side has no own line).
+        float delta = length(line) * (sideOwn ? 2.0 : 1.0) * invN;
+
+        vec2 yPx = xPx + d;
+        vec2 uvY = yPx / frameSize;
+        if (uvY.x < 0.0 || uvY.x > 1.0 || uvY.y < 0.0 || uvY.y > 1.0) {
+            // Nothing there: the weight this tap would have had is spread over
+            // the taps that remain (same as for pixels in front, see below).
+            if (isOwn) {
+                vec3 tx = trailToward(d, xF * k, xB * k);
+                lost += delta * tx.y * cylinder(dist, tx.x) / max(tx.z, 1.0);
+            }
+            continue;
         }
 
-        // Backward
-        vec2 uvB = vUv + BACK_SIGN * vBack * t;
-        if (uvB.x >= 0.0 && uvB.x <= 1.0 && uvB.y >= 0.0 && uvB.y <= 1.0) {
-            vec2 sPx = fetchVec(uvB, flowSize).ba * flowScale;
-            float w = exp(-SPEED_SELECTIVITY * abs(length(sPx) - centerSpeedB) / (centerSpeedB + 1.0));
-            w *= staticTapFactor(length(sPx), centerSpeedB);
-            accum += texture(uCurrentFrame, uvB) * w;
-            totalWeight += w;
+        vec4 yv = fetchVec(yPx, flowScale, flowSize);
+        vec2 yF = yv.rg * flowScale;
+        vec2 yB = yv.ba * flowScale * BACK_SIGN;
+        float devY = max(length(yF - domF), length(yB - domB));
+
+        // Pixels that move alike are one layer (each side of the split gets half).
+        float ext    = DEPTH_SOFT_REL * max(devX, devY) + DEPTH_SOFT_ABS;
+        float yFront = 0.5 + 0.5 * clamp((devY - devX) / ext, -1.0, 1.0);
+
+        float w;
+        if (isOwn) {
+            // X's own trail lets Y show through: Y is behind (or the same layer).
+            vec3 tx = trailToward(d, xF * k, xB * k);
+            float pot = delta * tx.y * cylinder(dist, tx.x) / max(tx.z, 1.0);
+            w     = pot * (1.0 - yFront);
+            lost += pot * yFront;
+        } else {
+            // Y's trail reaches back to X: Y smears over X.
+            vec3 ty = trailToward(-d, yF * k, yB * k);
+            w = delta * yFront * ty.y * cylinder(dist, ty.x) / max(ty.z, 1.0);
         }
+
+        accum += texture(uCurrentFrame, uvY) * w;
+        sumW  += w;
     }
 
-    vec4 blurred = accum / totalWeight;
+    // Whatever part of the shutter no trail covers is this pixel's own colour.
+    // Weight that X's own trail lost to pixels in front of it (it would pass
+    // behind them) is not "uncovered": it is spread over the taps that remain.
+    float wCenter = max(1.0 - sumW - lost, 0.0);
+    vec4 blurred  = (accum + centerColor * wCenter) / (sumW + wCenter);
     fragColor = mix(centerColor, blurred, fade);
 }
