@@ -1,24 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <!-- OpenVectorBlur dark palette: near-black ink, violet -> cyan accent (the "motion trail"). -->
+    <!-- OpenVectorBlur: neutral graphite, one off-white accent. -->
     <style name="Theme.OpenVectorBlur" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#8B6CFF</item>
-        <item name="colorOnPrimary">#0A0C10</item>
-        <item name="colorPrimaryContainer">#2A2160</item>
-        <item name="colorOnPrimaryContainer">#E6DEFF</item>
-        <item name="colorSecondary">#22D3EE</item>
-        <item name="colorOnSecondary">#00252B</item>
-        <item name="colorSurface">#0A0C10</item>
-        <item name="colorOnSurface">#EEF1F7</item>
-        <item name="colorSurfaceVariant">#1A1E28</item>
-        <item name="colorOnSurfaceVariant">#9AA3B5</item>
-        <item name="colorOutline">#2B3140</item>
-        <item name="colorOutlineVariant">#262B38</item>
-        <item name="android:colorBackground">#0A0C10</item>
-        <item name="android:windowBackground">#0A0C10</item>
-        <item name="android:statusBarColor">#0A0C10</item>
-        <item name="android:navigationBarColor">#12151C</item>
+        <item name="colorPrimary">#E4E6EA</item>
+        <item name="colorOnPrimary">#0E0F11</item>
+        <item name="colorPrimaryContainer">#2C2F34</item>
+        <item name="colorOnPrimaryContainer">#ECEDEF</item>
+        <item name="colorSecondary">#B9BDC4</item>
+        <item name="colorOnSecondary">#111214</item>
+        <item name="colorSurface">#0E0F11</item>
+        <item name="colorOnSurface">#ECEDEF</item>
+        <item name="colorSurfaceVariant">#202226</item>
+        <item name="colorOnSurfaceVariant">#8E939B</item>
+        <item name="colorOutline">#2C2F34</item>
+        <item name="colorOutlineVariant">#2C2F34</item>
+        <item name="android:colorBackground">#0E0F11</item>
+        <item name="android:windowBackground">#0E0F11</item>
+        <item name="android:statusBarColor">#0E0F11</item>
+        <item name="android:navigationBarColor">#0E0F11</item>
     </style>
 
 </resources>
