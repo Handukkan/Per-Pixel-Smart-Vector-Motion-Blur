@@ -206,6 +206,7 @@ class MainActivity : AppCompatActivity() {
         val timelineCard = buildTimelineCard()
         val lookCard = buildLookCard()
         val engineCard = buildEngineCard()
+        val screenCard = buildScreenCard()
         diagnosticsCard = buildDiagnosticsCard()
 
         contentColumn.addView(header, columnParams(0))
@@ -214,6 +215,7 @@ class MainActivity : AppCompatActivity() {
         contentColumn.addView(timelineCard, columnParams(12))
         contentColumn.addView(lookCard, columnParams(12))
         contentColumn.addView(engineCard, columnParams(12))
+        contentColumn.addView(screenCard, columnParams(12))
         contentColumn.addView(diagnosticsCard, columnParams(12))
 
         // Cinematic matches the slider defaults, so selecting it does not change anything.
@@ -299,6 +301,9 @@ class MainActivity : AppCompatActivity() {
         emptyState = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            // MATCH_PARENT alone wraps the content inside a ScrollView, leaving it stuck at the top.
+            // 240dp frame minus the 12dp margins.
+            minimumHeight = dp(216)
             background = dashed
             isClickable = true
             isFocusable = true
@@ -604,6 +609,25 @@ class MainActivity : AppCompatActivity() {
             VideoBlurProcessor.fastMotion = checked
             schedulePreview(immediate = true)
         }
+        return card
+    }
+
+    private fun buildScreenCard(): View {
+        val card = sectionCard()
+        val prefs = getPreferences(MODE_PRIVATE)
+        val toggle = MaterialSwitch(this).apply { isChecked = prefs.getBoolean("keep_screen_on", false) }
+        root.keepScreenOn = toggle.isChecked
+        toggle.setOnCheckedChangeListener { _, checked ->
+            root.keepScreenOn = checked
+            prefs.edit().putBoolean("keep_screen_on", checked).apply()
+        }
+        cardBody(card).addView(
+            optionRow(
+                "Keep screen on",
+                "Stops the screen from sleeping while this app is open, for example during a long export.",
+                toggle
+            )
+        )
         return card
     }
 
@@ -1181,14 +1205,17 @@ class MainActivity : AppCompatActivity() {
                 setLogExpanded(true)
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             } finally {
-                // NonCancellable: this must also run when the export was cancelled.
-                withContext(NonCancellable + Dispatchers.IO) { runCatching { temp.delete() } }
-                TransitionManager.beginDelayedTransition(bottomBar, AutoTransition())
-                exporting = false
-                exportJob = null
-                renderState()
-                refreshPreviewImage()
-                if (cancelled && !isDestroyed) snack("Export cancelled")
+                // The whole cleanup must be NonCancellable. Returning from a withContext that switches
+                // dispatcher inside a cancelled job throws again and would skip the UI reset below.
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) { runCatching { temp.delete() } }
+                    TransitionManager.beginDelayedTransition(bottomBar, AutoTransition())
+                    exporting = false
+                    exportJob = null
+                    renderState()
+                    refreshPreviewImage()
+                    if (cancelled && !isDestroyed) snack("Export cancelled")
+                }
             }
         }
     }
