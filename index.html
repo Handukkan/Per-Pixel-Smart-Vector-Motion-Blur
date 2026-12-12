@@ -79,6 +79,8 @@ table{border-collapse:collapse;width:100%;min-width:27rem}
 th,td{text-align:left;padding:.75rem .9rem .75rem 0;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--muted);font-weight:500;font-size:.9rem}
 td:first-child{font-weight:700;white-space:nowrap}
+.pipe.four{grid-template-columns:repeat(4,1fr)}
+.scroll table+table{margin-top:2rem}
 .spec{list-style:none;padding:0}
 .spec li{padding:.7rem 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:1rem}
 .spec li span:first-child{color:var(--muted)}
@@ -93,7 +95,7 @@ footer a{color:var(--text)}
   .hero{grid-template-columns:1fr}
   .phone{justify-self:start}
   .shots{grid-template-columns:1fr;max-width:17rem}
-  .pipe{grid-template-columns:1fr;gap:1rem}
+  .pipe,.pipe.four{grid-template-columns:1fr;gap:1rem}
   .feat,.two{grid-template-columns:1fr}
   nav ul{display:none}
 }
@@ -114,6 +116,7 @@ footer a{color:var(--text)}
       <li><a href="#preview">Preview</a></li>
       <li><a href="#how">How it works</a></li>
       <li><a href="#features">Features</a></li>
+      <li><a href="#fast">Fast motion</a></li>
       <li><a href="#build">Build</a></li>
       <li><a href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur">GitHub</a></li>
     </ul>
@@ -161,7 +164,7 @@ footer a{color:var(--text)}
         <li><b>Decode</b><span>MediaCodec to SurfaceTexture to an RGBA frame.</span></li>
         <li><b>Grayscale</b><span>Frames N-1, N and N+1 are prepared for flow.</span></li>
         <li><b>Flow</b><span>C++ and OpenCV DIS produce forward and backward vectors.</span></li>
-        <li><b>Blur</b><span><code>rsmb_vector_blur.frag</code> blurs frame N along those vectors.</span></li>
+        <li><b>Blur</b><span>A tile-max pass finds the fastest nearby vectors, then <code>rsmb_vector_blur.frag</code> blurs frame N, so fast objects also smear over the still background.</span></li>
         <li><b>Encode</b><span>MediaCodec (AVC) and MediaMuxer write an H.264 MP4.</span></li>
       </ol>
     </div>
@@ -176,12 +179,26 @@ footer a{color:var(--text)}
         <div><h3>Reliability filtering</h3><p>A forward-backward check rejects bad vectors, and a cross-fill borrows the opposite direction when only one passes.</p></div>
         <div><h3>Camera-motion fallback</h3><p>Where flow is rejected, a RANSAC affine model fills in the camera's movement.</p></div>
         <div><h3>Speed-adaptive smoothing</h3><p>Slow pixels get a small window, fast pixels a larger one, and near-static pixels are skipped.</p></div>
-        <div><h3>Edge-aware sampling</h3><p>Unfiltered vectors and speed-similarity weights keep moving edges from bleeding into the background.</p></div>
+        <div><h3>Edge-aware sampling</h3><p>Unfiltered vectors and speed-similarity weights keep the edges of moving objects clean.</p></div>
         <div><h3>Jittered sampling, soft fade</h3><p>Noise turns ghost copies into fine grain, and there is no visible line between blurred and unblurred areas.</p></div>
         <div><h3>Fast iteration</h3><p>Flow runs at half resolution and is cached, so moving a slider doesn't recompute it.</p></div>
         <div><h3>Live preview</h3><p>Scrub the timeline and check the blur on any frame before exporting.</p></div>
         <div><h3>Built-in diagnostics</h3><p>An on-screen log names the exact pipeline step that failed.</p></div>
       </div>
+    </div>
+  </section>
+
+  <section id="fast">
+    <div class="wrap">
+      <h2>Fast motion</h2>
+      <p class="sub">When the camera rushes forward, the fastest pixels leave the frame, so the usual forward-backward check can't verify them. With Fast motion on, they're kept as candidates and checked another way.</p>
+      <ol class="pipe four">
+        <li><b>Fit the ground</b><span>A ground-plane (homography) model is fitted over verified vectors and candidates together.</span></li>
+        <li><b>Check candidates</b><span>Ones the model explains are accepted. Otherwise its prediction is used, only if the opposite direction agrees.</span></li>
+        <li><b>Correct for perspective</b><span>Mirrored vectors are scaled, because near ground accelerates toward the camera.</span></li>
+        <li><b>Replace false stills</b><span>Far too slow vectors are replaced when the images refute them. Static HUD panels stay protected.</span></li>
+      </ol>
+      <p class="sub">It only runs when a frame has enough fast, unverifiable pixels, and adds roughly 10–20% flow time on those frames.</p>
     </div>
   </section>
 
@@ -197,6 +214,14 @@ footer a{color:var(--text)}
               <tr><td>Sensitivity</td><td>0 – 1</td><td>0.75</td><td>How strictly motion vectors are accepted</td></tr>
               <tr><td>Samples</td><td>8 – 32</td><td>16</td><td>Samples per vector: smoother but slower</td></tr>
               <tr><td>Timeline</td><td>Video length</td><td>0</td><td>Picks the frame shown in the preview</td></tr>
+            </tbody>
+          </table>
+          <table>
+            <thead><tr><th>Switch</th><th>Default</th><th>What it does</th></tr></thead>
+            <tbody>
+              <tr><td>Overlay tracking</td><td>On</td><td>Keeps blurring motion behind static banners, text and translucent GUI. Opaque overlays stay sharp.</td></tr>
+              <tr><td>Fine detail</td><td>On</td><td>Slower, finer flow for small fast detail such as asphalt, grass or gravel</td></tr>
+              <tr><td>Fast motion</td><td>On</td><td>Recovers very fast motion: ground rushing past, zooms and hard pans</td></tr>
             </tbody>
           </table>
         </div>
@@ -221,6 +246,7 @@ cd Per-Pixel-Smart-Vector-Motion-Blur
 gradle assembleDebug
 <i># APK: app/build/outputs/apk/debug/app-debug.apk</i></pre>
       <p class="sub">No toolchain? Run the <strong>Build OpenVectorBlur APK</strong> workflow from the Actions tab and download the <code>OpenVectorBlur-APK</code> artifact.</p>
+      <p class="sub">To tune quality and speed, edit the constants at the top of <code>optical_flow_engine.cpp</code> and the blur shader. Desktop test benches for the <a href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur/tree/main/tools/fast-motion-tesr">flow engine</a> and <a href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur/tree/main/tools/shader-test">shaders</a> run on synthetic scenes.</p>
       <div class="cta">
         <a class="btn main" href="https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur/releases/latest">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg>
