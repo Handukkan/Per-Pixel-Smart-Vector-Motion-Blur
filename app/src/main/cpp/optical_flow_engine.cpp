@@ -1881,6 +1881,30 @@ static void refillGuessed(const Mat& curr, const Mat& other, const Mat& opposite
     });
 }
 
+// Large rotating motion leaves the field shattered: rejected pixels get guesses from
+// different sources (mirror, neighbour, camera), patch by patch. Pixels that disagree
+// with the median of their wider surroundings (taken at 1/4 size) are replaced by it.
+static void removeOutlierPatches(Mat& flow, const Mat& measured) {
+    Mat ch[2], med[2];
+    cv::split(flow, ch);
+    for (int c = 0; c < 2; ++c) {
+        Mat small;
+        cv::resize(ch[c], small, cv::Size(std::max(1, flow.cols / 4), std::max(1, flow.rows / 4)), 0, 0, cv::INTER_NEAREST);
+        for (int i = 0; i < 4; ++i) cv::medianBlur(small, small, 5);
+        cv::resize(small, med[c], flow.size(), 0, 0, cv::INTER_LINEAR);
+    }
+    for (int y = 0; y < flow.rows; ++y) {
+        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        for (int x = 0; x < flow.cols; ++x) {
+            if (measured.at<uchar>(y, x)) continue;   // verified vectors (small fast objects) stay
+            const cv::Vec2f m(med[0].at<float>(y, x), med[1].at<float>(y, x));
+            const float tol = std::max(3.0f, 0.25f * std::sqrt(m.dot(m)));
+            const cv::Vec2f d = f[x] - m;
+            if (d.dot(d) > tol * tol) f[x] = m;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Edge-aware smoothing
 // ---------------------------------------------------------------------------
@@ -2451,6 +2475,9 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
             else if (gBack.ok)
                 fillRejectedWithGlobal(gBack, backOk, backValid);
         }
+
+        removeOutlierPatches(fwdOk, fwdMeasured);
+        removeOutlierPatches(backOk, backMeasured);
 
         Mat fwdSmoothed, backSmoothed;
         smoothValidVectors(fwdOk,  fwdValid,  currGray, fwdSmoothed);
