@@ -15,6 +15,9 @@ Stand as **Open-Source Vector Motion Blur**. OpenVectorBlur adds realistic motio
 - **Bidirectional optical flow:** motion is estimated with OpenCV's DIS optical flow in both directions, using the previous, current and next frames.
 - **Reliability filtering:** a forward-backward consistency check rejects unreliable vectors, and a cross-fill step borrows the negated vector from the opposite direction when only one passes.
 - **Camera-motion fallback:** where flow is rejected, a RANSAC-fitted global affine motion model fills in the camera's movement, so low-texture areas don't break up.
+- **Scene-cut detection:** when most of the picture cannot be explained even after motion compensation (a hard cut), that direction gets no vectors at all, so one shot is never smeared into the next. Exposure changes and flashes are ignored.
+- **Fast-mover recovery:** small objects that move farther than DIS can follow (a thrown ball, a bird, a swinging hand) are found by matching them in the previous and next frame at once, which also settles repeating textures like grass and gravel.
+- **Checked guesses:** vectors that were rejected and then filled in are compared with the pixels; next to a fast object the nearby background's motion replaces the object's smeared vector when it clearly explains the picture better.
 - **Speed-adaptive smoothing:** slow pixels get a small smoothing window and fast pixels a larger one; near-static pixels are skipped to save work.
 - **Edge-aware sampling:** vectors are fetched unfiltered so foreground and background motion aren't blended, and samples are weighted by speed similarity to keep edges of moving objects clean.
 - **Jittered sampling and soft fade:** per-pixel interleaved gradient noise turns ghost copies into fine noise, and a smooth fade avoids a visible boundary between blurred and unblurred regions.
@@ -80,6 +83,18 @@ It only runs when there are enough fast, unverifiable pixels, and costs roughly 
 
 The behaviour is covered by a synthetic test bench that runs the real C++ engine on a voxel-style ground with exact ground truth; see [`tools/fast-motion-test`](tools/fast-motion-test/README.md).
 
+### Cuts, fast movers and checked guesses
+
+Three more stages of the flow engine (`optical_flow_engine.cpp`, constants in the `kCut*`, `kLm*` and `kRefill*` blocks):
+
+- **Scene cuts** (`detectSceneCut`): after motion compensation, a pair of frames whose 16 px blocks are mostly unexplained (mean error above 18 gray levels, block offset removed) *and* which also differ without compensation is a cut. This is the approach of MVTools' scene-change threshold. The cut direction is emptied, nothing is mirrored into it, and the other direction still blurs normally.
+- **Fast movers** (`recoverMovers`): pixels that differ from both neighbouring frames and that DIS explains in neither direction are grouped into blobs. Each blob is searched in the next frame at `+d` and in the previous frame at `-d` (constant velocity) with one summed matching error, then refined at full resolution and grown to the whole object. Weak matches (above `kLmMaxMse`) and ambiguous ones are discarded. It runs on every frame and exits early when there is no such blob; the old `largeMotion` switch is kept for API compatibility but is no longer needed.
+- **Checked guesses** (`refillGuessed`): for 4x4 blocks of copied or mirrored vectors, the vectors that dominate the frame (peaks of the vector histogram, refined to sub-pixel) and well-supported neighbours are offered as alternatives. A candidate replaces the guess only if it matches the previous or next frame clearly better. It is skipped when the vector field is continuous (zoom, forward driving), where the fast-motion model is in charge.
+
+### Flow benchmark
+
+[`tools/flow-benchmark`](tools/flow-benchmark/README.md) runs the real engine and the real blur shaders on layered scenes with exact ground truth and scores the blur against a brute-force sub-frame average. On eleven scenes it improved the mean PSNR by about 1.3 dB, by about 9.5 dB on small fast objects, by about 3 dB on a multi-layer parallax scene, and removed all vector leakage across scene cuts. The largest loss on any scene was 0.3 dB. See the tool's README for the table and the caveats.
+
 ## Requirements
 
 - Android 8.0 (API 26) or newer
@@ -118,14 +133,15 @@ app/src/main/
 │   ├── NativeFlow.kt            # JNI bridge to the C++ flow engine
 │   └── CreditsActivity.kt       # Credits screen
 ├── cpp/
-│   ├── optical_flow_engine.cpp  # DIS flow, consistency check, RANSAC fallback, fast-motion recovery
+│   ├── optical_flow_engine.cpp  # DIS flow, consistency check, RANSAC fallback, fast-motion recovery, scene cuts, mover recovery
 │   └── CMakeLists.txt
 └── assets/
     ├── rsmb_vector_blur.frag    # Vector blur fragment shader (reconstruction filter)
     ├── rsmb_tilemax.frag        # Tile-max pass for the blur shader
     └── fullscreen.vert
 tools/
-└── fast-motion-test/            # Desktop test bench for the flow engine (synthetic scenes + ground truth)
+├── fast-motion-test/            # Desktop test bench for the flow engine (synthetic scenes + ground truth)
+└── flow-benchmark/              # Layered scenes + real engine + real shaders, scored against a brute-force blur
 ```
 
 ## Tuning

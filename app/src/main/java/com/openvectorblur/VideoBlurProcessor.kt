@@ -98,6 +98,9 @@ object VideoBlurProcessor {
     /** Recover vectors for very fast motion (forward / zoom over ground, hard pans) that leaves the frame. */
     @Volatile var fastMotion = true
 
+    /** Soft, NSMB-like blur: smoothed vectors and a plain average along them, no layering. */
+    @Volatile var smoothLook = true
+
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
             synchronized(this) {
@@ -110,9 +113,10 @@ object VideoBlurProcessor {
             }
         }
         NativeFlow.configure(overlayTracking, fineDetail, largeMotion, fastMotion)
+        NativeFlow.setSmoothVectors(smoothLook)
         log.d(
             "Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail " +
-                "largeMotion=$largeMotion fastMotion=$fastMotion"
+                "largeMotion=$largeMotion fastMotion=$fastMotion smoothLook=$smoothLook"
         )
     }
 
@@ -1117,6 +1121,7 @@ void main() {
         private val locSamples = GL.glGetUniformLocation(program, "uSamples")
         private val locTileSize = GL.glGetUniformLocation(program, "uTileSize")
         private val locDominant = GL.glGetUniformLocation(program, "uDominant")
+        private val locSmooth = GL.glGetUniformLocation(program, "uSmoothLook")
 
         // Tile-max passes: the longest forward / backward vector of every TILE x TILE block, so a pixel
         // beside a fast object can tell that something fast may smear over it (see rsmb_tilemax.frag).
@@ -1243,6 +1248,7 @@ void main() {
             GL.glUniform1f(locBlur, blurAmount)
             GL.glUniform1i(locSamples, samples)
             GL.glUniform1i(locTileSize, tile)
+            GL.glUniform1i(locSmooth, if (smoothLook) 1 else 0)
             GL.glUniform4f(locDominant, dominant[0], dominant[1], dominant[2], dominant[3])
             quad.draw()
         }
