@@ -24,6 +24,9 @@ object NativeFlow {
         fastMotion: Boolean
     )
 
+    /** Low-pass filters the output vectors for the shader's smooth look. Does not reset the flow cache. */
+    external fun setSmoothVectors(on: Boolean)
+
     external fun computeBidirectionalVectors(
         prevGrayArr: ByteArray,
         currGrayArr: ByteArray,

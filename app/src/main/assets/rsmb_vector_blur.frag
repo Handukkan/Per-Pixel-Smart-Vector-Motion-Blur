@@ -11,6 +11,7 @@ uniform float uBlurAmount;
 uniform int   uSamples;             // taps per side
 uniform int   uTileSize;            // tile edge in flow texels
 uniform vec4  uDominant;            // median fwd.xy / back.xy of the whole frame (flow texels)
+uniform int   uSmoothLook;          // 1: plain average along the pixel's own vectors (soft look)
 
 // Sign for the backward trace.
 //  +1.0 : .ba is a conventional backward flow (current -> previous frame),
@@ -87,6 +88,26 @@ void main() {
 
     // Shutter: 0.5 * amount per side (amount 1.0 = 360 degrees, 0.5 = 180).
     float k = uBlurAmount * 0.5;
+
+    if (uSmoothLook == 1) {
+        // The engine has already low-pass filtered the vectors for this mode.
+        vec4 v = fetchVec(xPx, flowScale, flowSize);
+        vec2 f = v.rg * flowScale * k;
+        vec2 b = v.ba * flowScale * k * BACK_SIGN;
+        if (max(length(f), length(b)) < 0.25 || uSamples <= 0) {
+            fragColor = centerColor;
+            return;
+        }
+        float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        vec4 sum = vec4(0.0);
+        for (int i = 0; i < uSamples; i++) {
+            float t = (float(i) + jit) / float(uSamples);
+            sum += texture(uCurrentFrame, (xPx + f * t) / frameSize);
+            sum += texture(uCurrentFrame, (xPx + b * t) / frameSize);
+        }
+        fragColor = sum / float(2 * uSamples);
+        return;
+    }
 
     // Longest vectors in the 3x3 tile neighbourhood.
     ivec2 tile   = ivec2(vUv * flowSize) / uTileSize;

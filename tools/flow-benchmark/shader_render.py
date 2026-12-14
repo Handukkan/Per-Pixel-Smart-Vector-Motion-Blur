@@ -12,7 +12,7 @@ P_TILE = ctx.program(vertex_shader=VERT, fragment_shader=desk(open(ASSETS + "rsm
 P_BLUR = ctx.program(vertex_shader=VERT, fragment_shader=desk(open(ASSETS + "rsmb_vector_blur.frag").read()))
 vao = lambda p: ctx.vertex_array(p, [(vbo, "2f 2f", "aPosition", "aTexCoord")])
 
-def blur(rgb, vec, amount=0.5, samples=16):
+def blur(rgb, vec, amount=0.5, samples=16, smooth=False):
     """rgb: HxWx3 uint8, vec: HxWx4 float (fwd.xy, back.xy in px). Returns HxWx3 uint8."""
     h, w = rgb.shape[:2]
     frame = np.dstack([rgb, np.full((h, w), 255, np.uint8)])
@@ -29,6 +29,8 @@ def blur(rgb, vec, amount=0.5, samples=16):
     ft.use(0); vt.use(1); t2.use(2)
     P_BLUR["uCurrentFrame"] = 0; P_BLUR["uMotionVectors"] = 1; P_BLUR["uTileMax"] = 2
     P_BLUR["uBlurAmount"] = amount; P_BLUR["uSamples"] = samples; P_BLUR["uTileSize"] = T
+    if "uSmoothLook" in P_BLUR:
+        P_BLUR["uSmoothLook"] = int(smooth)
     if "uDominant" in P_BLUR:
         P_BLUR["uDominant"] = tuple(float(np.median(vec[::4, ::4, c])) for c in range(4))
     vao(P_BLUR).render(moderngl.TRIANGLE_STRIP)

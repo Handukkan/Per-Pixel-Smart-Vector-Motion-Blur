@@ -226,6 +226,20 @@ static constexpr float kOverlayInvalidAlpha = 0.5f;
 // contaminated halo around the overlay is covered as well.
 static constexpr int   kOverlayMargin     = 19;
 
+// Smooth look: the vector field is low-pass filtered (sigma as a fraction of the longer
+// side) for the shader's plain line-average blur, so object outlines melt instead of tearing.
+static constexpr float kSmoothLookSigmaFrac = 0.005f;
+static bool gSmoothLook = false;   // guarded by flowMutex
+
+static void smoothForLook(Mat& flow) {
+    const cv::Size full = flow.size();
+    const double sigma = kSmoothLookSigmaFrac * std::max(full.width, full.height) / 4.0;
+    Mat small;
+    cv::resize(flow, small, cv::Size(std::max(1, full.width / 4), std::max(1, full.height / 4)), 0, 0, cv::INTER_AREA);
+    cv::GaussianBlur(small, small, cv::Size(0, 0), sigma);
+    cv::resize(small, flow, full, 0, 0, cv::INTER_LINEAR);
+}
+
 static void applyDisSettings() {
     disFlow = cv::DISOpticalFlow::create(cv::DISOpticalFlow::PRESET_MEDIUM);
     if (kDisGradientIters > 0)
@@ -2212,6 +2226,12 @@ Java_com_openvectorblur_NativeFlow_configure(JNIEnv* env, jobject,
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_openvectorblur_NativeFlow_setSmoothVectors(JNIEnv*, jobject, jboolean on) {
+    std::lock_guard<std::mutex> lock(flowMutex);
+    gSmoothLook = (on == JNI_TRUE);   // applied after the cached raw flows: no cache reset
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         JNIEnv* env, jobject,
         jbyteArray prevArr, jbyteArray currArr, jbyteArray nextArr,
@@ -2312,8 +2332,13 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         cache.valid = true;
 
         // Hard cut between the frames? Then that direction has no valid motion at all.
-        const bool fwdCut  = detectSceneCut(currS, nextS, fwdS);
-        const bool backCut = detectSceneCut(currS, prevS, backS);
+        // A neighbour that is byte-identical to the current frame (first / last frame of the
+        // clip, or a duplicated frame) carries no motion. Treat that side as absent, so its
+        // zeros are never borrowed into the real side, and mirror the real side at the end.
+        const bool fwdStill  = sameBytes(currGray, nextGray);
+        const bool backStill = sameBytes(currGray, prevGray);
+        const bool fwdCut  = fwdStill  || detectSceneCut(currS, nextS, fwdS);
+        const bool backCut = backStill || detectSceneCut(currS, prevS, backS);
         const bool anyCut  = fwdCut || backCut;
 
         // Back to full resolution (vectors scaled to full-resolution pixels).
@@ -2483,11 +2508,20 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         smoothValidVectors(fwdOk,  fwdValid,  currGray, fwdSmoothed);
         smoothValidVectors(backOk, backValid, currGray, backSmoothed);
 
+        if (gSmoothLook) {
+            smoothForLook(fwdSmoothed);
+            smoothForLook(backSmoothed);
+        }
+
         // Opaque overlay -> no blur on it (text stays sharp); translucent -> partial.
         if (gOverlay) {
             scaleByOpacity(alphaEff, fwdSmoothed);
             scaleByOpacity(alphaEff, backSmoothed);
         }
+
+        // Constant velocity for the missing side (never across a real scene cut).
+        if (backStill && !fwdCut)  fwdSmoothed.convertTo(backSmoothed, -1, -1.0);
+        if (fwdStill && !backCut)  backSmoothed.convertTo(fwdSmoothed, -1, -1.0);
 
         // Interleave as fx, fy, bx, by per pixel (CV_32FC4).
         // `src` channels are numbered across the array: fwd = 0,1 and back = 2,3.
