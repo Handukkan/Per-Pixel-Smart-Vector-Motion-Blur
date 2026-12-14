@@ -77,6 +77,28 @@ vec4 fetchVec(vec2 framePx, vec2 flowScale, vec2 flowSize) {
     return texelFetch(uMotionVectors, p, 0);
 }
 
+// Second gather direction: the neighbourhood vector sticking out furthest
+// sideways from the longest one (a rotating limb next to a running body).
+// Returns zero if everything nearby moves along the same line, or opposite to it
+// (the other shutter side already covers that).
+vec2 crossDirection(ivec2 tile, ivec2 tileSz, vec2 first, bool back) {
+    float len = length(first);
+    if (len < 1e-3) return vec2(0.0);
+    vec2 dir = first / len;
+    vec2 best = vec2(0.0);
+    float bestPerp = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec2 t = clamp(tile + ivec2(dx, dy), ivec2(0), tileSz - ivec2(1));
+            vec4 v = texelFetch(uTileMax, t, 0);
+            vec2 c = back ? v.ba : v.rg;
+            float perp = abs(dir.x * c.y - dir.y * c.x);
+            if (perp > bestPerp && perp > 0.35 * length(c)) { bestPerp = perp; best = c; }
+        }
+    }
+    return best;
+}
+
 void main() {
     vec4 centerColor = texture(uCurrentFrame, vUv);
 
@@ -105,6 +127,8 @@ void main() {
             if (b2 > nmB2) { nmB2 = b2; nmB = v.ba; }
         }
     }
+    vec2 nmF2nd = crossDirection(tile, tileSz, nmF, false) * flowScale;
+    vec2 nmB2nd = crossDirection(tile, tileSz, nmB, true) * flowScale * BACK_SIGN;
     nmF *= flowScale;
     nmB *= flowScale * BACK_SIGN;
 
@@ -134,6 +158,11 @@ void main() {
     bool ownF = length(lineOF) > 0.5;
     bool ownB = length(lineOB) > 0.5;
 
+    vec2 line2F = nmF2nd * k;
+    vec2 line2B = nmB2nd * k;
+    bool twoF = length(line2F) > 1.0;
+    bool twoB = length(line2B) > 1.0;
+
     // Per-pixel jitter (interleaved gradient noise): turns visible ghost
     // copies into fine noise, which reads as real motion blur.
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy,
@@ -151,15 +180,21 @@ void main() {
         bool  sideOwn = fwdSide ? ownF : ownB;
         bool  isOwn   = sideOwn && ((j & 1) == 1);
 
+        // Neighbourhood taps alternate between the two directions, if there are two.
+        bool two   = fwdSide ? twoF : twoB;
+        int  nbr   = sideOwn ? j / 2 : j;
+        bool isSecond = two && !isOwn && ((nbr & 1) == 1);
+
         vec2 line = isOwn ? (fwdSide ? lineOF : lineOB)
-                          : (fwdSide ? lineNF : lineNB);
+                  : isSecond ? (fwdSide ? line2F : line2B)
+                             : (fwdSide ? lineNF : lineNB);
         vec2 d = line * t;
         float dist = length(d);
         if (dist < 0.25) continue;
 
-        // Distance one tap stands for along its line (each line holds every
-        // second tap, or all of them when this side has no own line).
-        float delta = length(line) * (sideOwn ? 2.0 : 1.0) * invN;
+        // Distance one tap stands for along its line: the taps of this side are
+        // shared by the own line and one or two neighbourhood lines.
+        float delta = length(line) * (sideOwn ? 2.0 : 1.0) * (!isOwn && two ? 2.0 : 1.0) * invN;
 
         vec2 yPx = xPx + d;
         vec2 uvY = yPx / frameSize;
