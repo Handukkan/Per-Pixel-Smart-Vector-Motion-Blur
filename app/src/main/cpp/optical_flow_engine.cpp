@@ -44,6 +44,39 @@ static constexpr float kSkipSmoothPx = 0.5f;
 
 // QUALITY ---------------------------------------------------------------------
 
+// Refill: pixels whose vector was rejected by the checks get a GUESSED vector (copied from
+// the nearest measured pixel, mirrored from the other direction, or the camera model). Next
+// to a fast object the nearest measured vector is the OBJECT's, which smears the object's
+// motion over the background around it (DIS itself does that over a wide halo, and the
+// checks correctly reject it). For each block of guessed pixels the vectors measured nearby
+// are therefore offered as alternatives, and one replaces the guess when it explains the
+// pixels clearly better in the next frame or (constant velocity) in the previous one.
+static constexpr bool  kUseRefill        = true;
+static constexpr int   kRefillBlock      = 4;       // px
+static constexpr int   kRefillMinGuessed = 6;       // guessed pixels a block needs (of 16)
+static constexpr float kRefillOkCost     = 6.0f;    // gray levels: the guess is already fine
+static constexpr float kRefillMargin     = 4.0f;    // gray levels the winner must be better by
+static constexpr float kRefillRel        = 0.6f;    // ... and by this factor
+static constexpr float kRefillMaxCost    = 10.0f;   // gray levels: a good match in absolute terms
+static constexpr int   kRefillMinSupport = 2;       // samples that must agree on a candidate
+static constexpr int   kRefillMaxModes   = 10;      // frame-wide dominant motions offered to every block
+static constexpr float kRefillModeBin    = 2.0f;    // px: histogram bin of the mode search
+static constexpr int   kRefillModeMin    = 40;      // samples (every 3rd pixel) a motion needs to count as a mode
+static constexpr float kRefillMinCoverage = 0.5f;  // share of the measured field the modes must explain
+
+
+// Scene cuts: across a hard cut the flow is meaningless and the blur would smear one shot
+// into the other. Like MVTools' scene-change test (thSCD1 / thSCD2) the pair is declared a
+// cut when most blocks stay unexplained EVEN AFTER motion compensation. A block counts as
+// unexplained when its mean absolute error (average offset removed, so exposure changes and
+// flashes are ignored) exceeds kCutBlockErr gray levels. The cut direction gets no vectors
+// at all (zero blur on that side), and nothing is mirrored into it from the other side.
+static constexpr bool  kUseCutDetection = true;
+static constexpr int   kCutBlock        = 16;      // block size at flow resolution
+static constexpr float kCutBlockErr     = 18.0f;
+static constexpr float kCutMovingFrac   = 0.70f;   // unexplained blocks with motion compensation ...
+static constexpr float kCutStillFrac    = 0.60f;   // ... and without it (a fast pan must not look like a cut)
+
 // Forward-backward check: allowed squared error = thresh^2 + kRelTol * (|f|^2 + |r|^2).
 static constexpr float kRelTol = 0.01f;
 
@@ -88,8 +121,11 @@ static bool gOverlay = false;   // guarded by flowMutex
 // Fine detail: small, fast, low-contrast texture (asphalt, grass, gravel).
 static bool gFine = false;      // guarded by flowMutex
 // Large motion: objects that jump farther than DIS can follow are re-found by
-// block matching.
+// block matching (see recoverMovers). With kAutoMoverRecovery it also runs when this
+// flag is off: it costs ~nothing on footage with no such object (early exit) and it
+// only writes vectors that clearly beat DIS photometrically.
 static bool gLargeMotion = false;   // guarded by flowMutex
+static constexpr bool kAutoMoverRecovery = true;
 // Fast-motion recovery: very fast motion (camera moving forward / zooming over
 // tiled ground, fast pans) pushes pixels out of the frame. Their flow cannot be
 // verified, so it used to be thrown away. See recoverOffFrame().
@@ -138,11 +174,14 @@ static constexpr float kOffSlowMinPredPx = 8.0f;    // ... and the prediction is
 static constexpr float kOffPredBetter    = 0.75f;   // in-frame prediction must leave < this * the vector's residual
 
 static constexpr int    kLmDiff       = 20;    // gray levels: "DIS did not explain this pixel"
-static constexpr int    kLmMinArea    = 64;    // smaller blobs are noise (full-res px)
-static constexpr int    kLmMaxBlobs   = 8;     // per direction, largest first (limits cost)
-static constexpr float  kLmSearchFrac = 0.6f;  // search radius, fraction of longer side
+static constexpr int    kLmMinArea    = 48;    // smaller blobs are noise (full-res px)
+static constexpr int    kLmMaxBlobs   = 12;    // largest first (limits cost)
+static constexpr int    kLmGrowPx     = 24;    // an object is grown this far beyond its matched blob
+static constexpr float  kLmEvidenceMaxAlpha = 0.90f;   // pixels more opaque than this are never movers
+static constexpr float  kLmSearchFrac = 0.45f; // search radius, fraction of longer side
 static constexpr double kLmMinStd     = 8.0;   // flatter templates cannot be located
 static constexpr float  kLmMaxErr     = 14.0f; // max mean gray error to accept a match
+static constexpr float  kLmMaxMse     = 400.0f; // coarse match error (per pixel, half-res) above which a match is not believed
 
 static inline float flowScaleNow() { return gFine ? 0.75f : kFlowScale; }
 static inline float relTolNow()    { return gFine ? 0.03f : kRelTol; }
@@ -1310,85 +1349,259 @@ static void pushPullFill(Mat& flow, Mat& valid, const Mat& region) {
 }
 
 // ---------------------------------------------------------------------------
-// Large motion (block matching)
+// Scene cuts
 // ---------------------------------------------------------------------------
 
-// DIS is coarse-to-fine: an object that moves much farther than its own size
-// vanishes at the coarse levels and gets no usable vector. This finds the blobs
-// DIS failed to explain, searches for each one in the other frame, and writes
-// the vector where it clearly beats DIS.
-//   curr, other : the frame pair of this direction
-//   opposite    : the third frame, used to split "object" from "uncovered" blobs
-//   dis         : raw full-res DIS flow curr -> other
-//   alpha       : overlay alpha (may be empty); overlay pixels are left alone
-static void matchLargeMotion(const Mat& curr, const Mat& other, const Mat& opposite,
-                             const Mat& dis, const Mat& alpha, Mat& flow, Mat& valid) {
+// Fraction of kCutBlock x kCutBlock blocks of (a - b) whose mean absolute error, after
+// removing the block's average offset, exceeds kCutBlockErr. a, b: CV_8UC1, same size.
+static float unexplainedBlockFraction(const Mat& a, const Mat& b) {
+    Mat a32, b32, d;
+    a.convertTo(a32, CV_32F);
+    b.convertTo(b32, CV_32F);
+    cv::subtract(a32, b32, d);
+
+    const cv::Size grid(std::max(1, a.cols / kCutBlock), std::max(1, a.rows / kCutBlock));
+    Mat dc, dcUp, ad, mad, bad;
+    cv::resize(d, dc, grid, 0, 0, cv::INTER_AREA);           // per-block offset
+    cv::resize(dc, dcUp, d.size(), 0, 0, cv::INTER_NEAREST);
+    cv::absdiff(d, dcUp, ad);
+    cv::resize(ad, mad, grid, 0, 0, cv::INTER_AREA);         // per-block mean abs error
+    cv::compare(mad, static_cast<double>(kCutBlockErr), bad, cv::CMP_GT);
+    return static_cast<float>(cv::countNonZero(bad)) / static_cast<float>(grid.area());
+}
+
+// True if `other` is a different shot than `curr`. `flow` is curr -> other at the
+// resolution of the (CV_8UC1) frames.
+static bool detectSceneCut(const Mat& curr, const Mat& other, const Mat& flow) {
+    if (!kUseCutDetection) return false;
+    if (curr.cols < 2 * kCutBlock || curr.rows < 2 * kCutBlock) return false;
+    Mat warped;
+    cv::remap(other, warped, flowToMap(flow), cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    const float moving = unexplainedBlockFraction(curr, warped);
+    const float still  = moving >= kCutMovingFrac ? unexplainedBlockFraction(curr, other) : 0.0f;
+    return moving >= kCutMovingFrac && still >= kCutStillFrac;
+}
+
+// ---------------------------------------------------------------------------
+// Fast movers (block matching)
+// ---------------------------------------------------------------------------
+
+// DIS is coarse-to-fine: an object that is small compared with how far it moves
+// (a thrown ball, a bird, a hand swinging past) vanishes at the coarse levels and
+// ends up with a zero vector. Such an object shows up as pixels that differ from
+// BOTH neighbouring frames and that the DIS vector explains in neither direction.
+// This finds those blobs, searches for each one in the neighbouring frames, and
+// writes the vector where it clearly beats DIS.
+//
+// Under roughly constant velocity the blob must be found at +d in the next frame
+// AND at -d in the previous one. Both frames are searched at once and their
+// matching errors are added, which removes the ambiguity of repeating textures
+// (grass, gravel, tiles) where either frame alone has many equally good positions.
+// If that joint test fails (accelerating object, object missing in one frame) each
+// frame is searched on its own, with a stricter ambiguity test.
+//
+//   curr, prev, next : full-resolution gray frames
+//   disFwd, disBack  : raw full-resolution DIS flows curr -> next / curr -> prev
+//   alpha            : overlay alpha (may be empty). The overlay detector judges with the RAW
+//                      flow, which is garbage on exactly these objects, so it can mistake part of
+//                      a fast ball for a static logo. A pixel that a verified match moves is not
+//                      static: its alpha is cleared here.
+static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
+                          const Mat& disFwd, const Mat& disBack, Mat& alpha,
+                          Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid) {
     const int W = curr.cols;
     const int H = curr.rows;
-    const cv::Mat k3 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
-    const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+    if (W < 64 || H < 64) return;
+    const Mat k3 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+    const Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+    const Mat k9 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9));
 
-    // "bad" = changed between the frames AND the DIS vector does not explain it.
-    Mat warped, errOld, changed, bad, tmp;
-    cv::remap(other, warped, flowToMap(dis), cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
-    cv::absdiff(curr, warped, errOld);
-    cv::absdiff(curr, other, changed);
-    cv::compare(errOld, kLmDiff, bad, cv::CMP_GT);
-    cv::compare(changed, kLmDiff, tmp, cv::CMP_GT);
-    cv::bitwise_and(bad, tmp, bad);
+    // Evidence of a mover: differs from both neighbours, and DIS explains neither.
+    Mat warpN, warpP, errN, errP, chgN, chgP;
+    cv::remap(next, warpN, flowToMap(disFwd),  cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::remap(prev, warpP, flowToMap(disBack), cv::noArray(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    cv::absdiff(curr, warpN, errN);
+    cv::absdiff(curr, warpP, errP);
+    cv::absdiff(curr, next, chgN);
+    cv::absdiff(curr, prev, chgP);
+
+    Mat ev, t1, t2;
+    cv::compare(chgN, kLmDiff, ev, cv::CMP_GT);
+    cv::compare(chgP, kLmDiff, t1, cv::CMP_GT);
+    cv::bitwise_and(ev, t1, ev);
+    cv::compare(errN, kLmDiff, t1, cv::CMP_GT);
+    cv::compare(errP, kLmDiff, t2, cv::CMP_GT);
+    cv::bitwise_or(t1, t2, t1);
+    cv::bitwise_and(ev, t1, ev);
     if (!alpha.empty()) {
-        cv::compare(alpha, static_cast<double>(kOverlayInvalidAlpha), tmp, cv::CMP_GT);
-        bad.setTo(0, tmp);
+        cv::compare(alpha, static_cast<double>(kLmEvidenceMaxAlpha), t1, cv::CMP_GT);
+        ev.setTo(0, t1);                                // certainly a static overlay
     }
-    cv::morphologyEx(bad, bad, cv::MORPH_OPEN, k3);
-    if (cv::countNonZero(bad) < kLmMinArea) return;   // nothing to fix: cheap exit
+    cv::morphologyEx(ev, ev, cv::MORPH_OPEN, k3);
+    if (cv::countNonZero(ev) < kLmMinArea) return;      // nothing to fix: cheap exit
+    cv::morphologyEx(ev, ev, cv::MORPH_CLOSE, k9);      // the crescents of one object become one blob
 
-    Mat oppDiff, both, groups[2];
-    cv::absdiff(curr, opposite, oppDiff);
-    cv::compare(oppDiff, kLmDiff, both, cv::CMP_GT);
-    cv::bitwise_and(bad, both, groups[0]);
-    cv::bitwise_not(both, tmp);
-    cv::bitwise_and(bad, tmp, groups[1]);
-
-    struct Blob { int area, group, label; cv::Rect box; };
+    Mat labels, stats, centroids;
+    const int n = cv::connectedComponentsWithStats(ev, labels, stats, centroids, 8, CV_32S);
+    struct Blob { int area, label; cv::Rect box; };
     std::vector<Blob> blobs;
-    Mat labels[2];
-    for (int g = 0; g < 2; ++g) {
-        cv::dilate(groups[g], groups[g], k5);   // include the object's edges
-        Mat stats, centroids;
-        const int n = cv::connectedComponentsWithStats(groups[g], labels[g], stats, centroids, 8, CV_32S);
-        for (int i = 1; i < n; ++i) {
-            const int area = stats.at<int>(i, cv::CC_STAT_AREA);
-            if (area < kLmMinArea) continue;
-            blobs.push_back({ area, g, i, cv::Rect(
-                stats.at<int>(i, cv::CC_STAT_LEFT),  stats.at<int>(i, cv::CC_STAT_TOP),
-                stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT)) });
-        }
+    const int maxArea = W * H / 5;                      // bigger than this is not "an object"
+    for (int i = 1; i < n; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (area < kLmMinArea || area > maxArea) continue;
+        blobs.push_back({ area, i, cv::Rect(
+            stats.at<int>(i, cv::CC_STAT_LEFT),  stats.at<int>(i, cv::CC_STAT_TOP),
+            stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT)) });
     }
-    std::sort(blobs.begin(), blobs.end(),
-              [](const Blob& a, const Blob& b) { return a.area > b.area; });
+    std::sort(blobs.begin(), blobs.end(), [](const Blob& a, const Blob& b) { return a.area > b.area; });
     if (blobs.size() > static_cast<size_t>(kLmMaxBlobs)) blobs.resize(kLmMaxBlobs);
+    if (blobs.empty()) return;
 
-    // Coarse search runs at half resolution.
-    Mat currH, otherH;
-    cv::resize(curr,  currH,  cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
-    cv::resize(other, otherH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
-    const int radius = static_cast<int>(kLmSearchFrac * static_cast<float>(std::max(W, H))) / 2;
+    // The coarse search runs at half resolution.
+    Mat currH, nextH, prevH;
+    cv::resize(curr, currH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
+    cv::resize(next, nextH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
+    cv::resize(prev, prevH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
+    const int R = std::max(8, static_cast<int>(kLmSearchFrac * static_cast<float>(std::max(W, H))) / 2);
+    constexpr float kInf = 1e30f;
+
+    // Lowest value of `cost` and the lowest one outside a 17x17 window around it.
+    auto bestOf = [](const Mat& cost, int& bx, int& by, float& best, float& second) {
+        best = kInf; bx = by = 0;
+        for (int y = 0; y < cost.rows; ++y) {
+            const float* c = cost.ptr<float>(y);
+            for (int x = 0; x < cost.cols; ++x)
+                if (c[x] < best) { best = c[x]; bx = x; by = y; }
+        }
+        second = kInf;
+        for (int y = 0; y < cost.rows; ++y) {
+            const float* c = cost.ptr<float>(y);
+            for (int x = 0; x < cost.cols; ++x)
+                if ((std::abs(x - bx) > 8 || std::abs(y - by) > 8) && c[x] < second) second = c[x];
+        }
+    };
+
+    // Writes `d` (full-res displacement into `other`) over the WHOLE object that the matched
+    // blob belongs to. The blob itself only holds the high-contrast part of the object
+    // (its leading / trailing crescents); the rest (low-contrast parts, the area that
+    // overlaps its own previous / next position) is explained about equally well by "stays
+    // put" and by the true motion, so a per-pixel test cannot decide it. Instead the object
+    // is grown from the blob over the pixels that d explains clearly better than both "no
+    // motion" and DIS, then closed and hole-filled.
+    auto growAndWrite = [&](const cv::Rect& roi, const Mat& seed, const Mat& other,
+                            const Mat& errOld, int dx, int dy, Mat& flow, Mat& valid) {
+        const cv::Rect win = cv::Rect(roi.x - kLmGrowPx, roi.y - kLmGrowPx,
+                                      roi.width + 2 * kLmGrowPx, roi.height + 2 * kLmGrowPx) & cv::Rect(0, 0, W, H);
+        if (win.width < 8 || win.height < 8) return;
+
+        Mat e(win.size(), CV_32F), z(win.size(), CV_32F), o(win.size(), CV_32F);
+        for (int y = 0; y < win.height; ++y) {
+            const int gy = win.y + y;
+            const uchar* cr = curr.ptr<uchar>(gy) + win.x;
+            const uchar* ot = other.ptr<uchar>(gy) + win.x;
+            const uchar* eo = errOld.ptr<uchar>(gy) + win.x;
+            float* ep = e.ptr<float>(y);
+            float* zp = z.ptr<float>(y);
+            float* op = o.ptr<float>(y);
+            const int sy = gy + dy;
+            for (int x = 0; x < win.width; ++x) {
+                const int sx = win.x + x + dx;
+                ep[x] = (sx >= 0 && sx < W && sy >= 0 && sy < H)
+                            ? static_cast<float>(std::abs(static_cast<int>(cr[x]) - static_cast<int>(other.at<uchar>(sy, sx))))
+                            : 255.0f;
+                zp[x] = static_cast<float>(std::abs(static_cast<int>(cr[x]) - static_cast<int>(ot[x])));
+                op[x] = static_cast<float>(eo[x]);
+            }
+        }
+        // The match error is judged locally (5x5); "stays put" and "DIS" over a larger
+        // neighbourhood (9x9), so a few pixels whose gray value happens to equal the
+        // background's cannot punch holes into the object.
+        cv::boxFilter(e, e, -1, cv::Size(5, 5));
+        cv::boxFilter(z, z, -1, cv::Size(9, 9));
+        cv::boxFilter(o, o, -1, cv::Size(9, 9));
+
+        Mat seedW = Mat::zeros(win.size(), CV_8UC1);
+        seed.copyTo(seedW(cv::Rect(roi.x - win.x, roi.y - win.y, roi.width, roi.height)));
+
+        Mat cand(win.size(), CV_8UC1, cv::Scalar(0));
+        Mat strong = Mat::zeros(win.size(), CV_8UC1);   // d beats "stays put" AND DIS here
+        for (int y = 0; y < win.height; ++y) {
+            const float* ep = e.ptr<float>(y);
+            const float* zp = z.ptr<float>(y);
+            const float* op = o.ptr<float>(y);
+            const uchar* sp = seedW.ptr<uchar>(y);
+            uchar* cp = cand.ptr<uchar>(y);
+            uchar* st = strong.ptr<uchar>(y);
+            for (int x = 0; x < win.width; ++x) {
+                if (!(ep[x] < kLmMaxErr)) continue;
+                const bool better = ep[x] + 1.0f < std::min(zp[x], op[x]);
+                if (sp[x] || better) cp[x] = 255;
+                if (better) st[x] = 255;
+            }
+        }
+        // Only what is connected to the matched blob belongs to the object.
+        Mat lab;
+        const int nl = cv::connectedComponents(cand, lab, 8, CV_32S);
+        std::vector<uchar> keep(static_cast<size_t>(nl), 0);
+        for (int y = 0; y < win.height; ++y) {
+            const int* lp = lab.ptr<int>(y);
+            const uchar* sp = seedW.ptr<uchar>(y);
+            for (int x = 0; x < win.width; ++x)
+                if (sp[x] && lp[x] > 0) keep[lp[x]] = 1;
+        }
+        Mat obj = Mat::zeros(win.size(), CV_8UC1);
+        for (int y = 0; y < win.height; ++y) {
+            const int* lp = lab.ptr<int>(y);
+            uchar* op2 = obj.ptr<uchar>(y);
+            for (int x = 0; x < win.width; ++x)
+                if (lp[x] > 0 && keep[lp[x]]) op2[x] = 255;
+        }
+        cv::morphologyEx(obj, obj, cv::MORPH_CLOSE, k9);
+        {
+            Mat tmp = obj.clone();
+            std::vector<std::vector<cv::Point>> contours;
+            cv::findContours(tmp, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+            cv::drawContours(obj, contours, -1, cv::Scalar(255), cv::FILLED);
+        }
+        for (int y = 0; y < win.height; ++y) {
+            const uchar* op2 = obj.ptr<uchar>(y);
+            const uchar* st = strong.ptr<uchar>(y);
+            cv::Vec2f* f = flow.ptr<cv::Vec2f>(win.y + y) + win.x;
+            uchar* v = valid.ptr<uchar>(win.y + y) + win.x;
+            float* a = alpha.empty() ? nullptr : alpha.ptr<float>(win.y + y) + win.x;
+            for (int x = 0; x < win.width; ++x) {
+                if (!op2[x]) continue;
+                if (a && a[x] > kOverlayInvalidAlpha && !st[x]) continue;   // weak evidence cannot beat an overlay
+                f[x] = cv::Vec2f(static_cast<float>(dx), static_cast<float>(dy));
+                v[x] = 255;
+                if (a) a[x] = 0.0f;                                         // it moves: not a static overlay
+            }
+        }
+    };
 
     for (const Blob& blob : blobs) {
-        const int x0 = std::max(0, blob.box.x - 4) & ~1;
-        const int y0 = std::max(0, blob.box.y - 4) & ~1;
-        const int x1 = std::min(W, blob.box.x + blob.box.width + 4);
-        const int y1 = std::min(H, blob.box.y + blob.box.height + 4);
+        const int x0 = std::max(0, blob.box.x - 6) & ~1;
+        const int y0 = std::max(0, blob.box.y - 6) & ~1;
+        const int x1 = std::min(W, blob.box.x + blob.box.width + 6);
+        const int y1 = std::min(H, blob.box.y + blob.box.height + 6);
         const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
 
+        // The object: its blob, grown to include its edges and with holes filled
+        // (the part that overlaps its own previous / next position is not "changed").
         Mat mask;
-        cv::compare(labels[blob.group](roi), blob.label, mask, cv::CMP_EQ);
+        cv::compare(labels(roi), blob.label, mask, cv::CMP_EQ);
+        cv::dilate(mask, mask, k5);
+        {
+            Mat tmp = mask.clone();
+            std::vector<std::vector<cv::Point>> contours;
+            cv::findContours(tmp, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+            cv::drawContours(mask, contours, -1, cv::Scalar(255), cv::FILLED);
+        }
         const Mat tpl = curr(roi);
 
         cv::Scalar mean, stddev;
         cv::meanStdDev(tpl, mean, stddev, mask);
-        if (stddev[0] < kLmMinStd) continue;
+        if (stddev[0] < kLmMinStd) continue;            // flat: cannot be located
 
         const cv::Rect half(x0 / 2, y0 / 2, roi.width / 2, roi.height / 2);
         if (half.width < 4 || half.height < 4) continue;
@@ -1397,89 +1610,275 @@ static void matchLargeMotion(const Mat& curr, const Mat& other, const Mat& oppos
         const int count = cv::countNonZero(maskH);
         if (count < 16) continue;
 
-        const int sx0 = std::max(0, half.x - radius);
-        const int sy0 = std::max(0, half.y - radius);
-        const int sx1 = std::min(otherH.cols, half.x + half.width + radius);
-        const int sy1 = std::min(otherH.rows, half.y + half.height + radius);
+        // cost[(dy + R), (dx + R)] = mean squared error of the template placed at displacement
+        // (dx, dy) (half-res px) in `otherH`, plus a tiny length penalty so the shortest of
+        // equally good positions wins (e.g. along a straight line).
+        auto searchCost = [&](const Mat& otherH, Mat& cost) -> bool {
+            const int sx0 = std::max(0, half.x - R);
+            const int sy0 = std::max(0, half.y - R);
+            const int sx1 = std::min(otherH.cols, half.x + half.width + R);
+            const int sy1 = std::min(otherH.rows, half.y + half.height + R);
+            if (sx1 - sx0 < half.width || sy1 - sy0 < half.height) return false;
+            Mat res;
+            cv::matchTemplate(otherH(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0)), currH(half),
+                              res, cv::TM_SQDIFF, maskH);
+            cost = Mat(2 * R + 1, 2 * R + 1, CV_32F, cv::Scalar(kInf));
+            for (int y = 0; y < res.rows; ++y) {
+                const float* r = res.ptr<float>(y);
+                const int dy = y + sy0 - half.y;
+                if (dy < -R || dy > R) continue;
+                float* c = cost.ptr<float>(dy + R);
+                for (int x = 0; x < res.cols; ++x) {
+                    const int dx = x + sx0 - half.x;
+                    if (dx < -R || dx > R) continue;
+                    c[dx + R] = r[x] / static_cast<float>(count) +
+                                0.05f * std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                }
+            }
+            return true;
+        };
 
-        Mat res;
-        cv::matchTemplate(otherH(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0)), currH(half),
-                          res, cv::TM_SQDIFF, maskH);
+        Mat costN, costP;
+        const bool haveN = searchCost(nextH, costN);
+        const bool haveP = searchCost(prevH, costP);
+        if (!haveN || !haveP) continue;                 // object at the frame edge: leave it to DIS
 
-        // Lowest mean squared error; a tiny distance penalty picks the shortest
-        // of equally good positions (e.g. along a straight line).
-        float bestScore = 1e30f;
-        int cx = 0, cy = 0;
-        int lx = 0, ly = 0;   // position of the best score inside res
-        for (int y = 0; y < res.rows; ++y) {
-            float* r = res.ptr<float>(y);
-            for (int x = 0; x < res.cols; ++x) {
-                const float dx = static_cast<float>(x + sx0 - half.x);
-                const float dy = static_cast<float>(y + sy0 - half.y);
-                const float score = r[x] / static_cast<float>(count) + 0.05f * std::sqrt(dx * dx + dy * dy);
-                r[x] = score;
-                if (score < bestScore) {
-                    bestScore = score;
-                    lx = x;
-                    ly = y;
-                    cx = 2 * (x + sx0 - half.x);
-                    cy = 2 * (y + sy0 - half.y);
+        // Full-resolution displacements into next / previous (valid only if `found`).
+        int dN[2] = { 0, 0 }, dP[2] = { 0, 0 };
+        bool foundN = false, foundP = false;
+
+        // 1) Joint search: next at +d, previous at -d.
+        {
+            Mat costPf, joint;
+            cv::flip(costP, costPf, -1);                // costPf(d) = costP(-d)
+            cv::add(costN, costPf, joint);
+            int bx, by; float best, second;
+            bestOf(joint, bx, by, best, second);
+            if (best < 2.0f * kLmMaxMse && !(second < 1.5f * best + 120.0f)) {
+                dN[0] = 2 * (bx - R);  dN[1] = 2 * (by - R);
+                dP[0] = -dN[0];        dP[1] = -dN[1];
+                foundN = foundP = true;
+            }
+        }
+        // 2) Otherwise each frame on its own (stricter: a single frame is more ambiguous).
+        if (!foundN || !foundP) {
+            int bx, by; float best, second;
+            if (!foundN) {
+                bestOf(costN, bx, by, best, second);
+                if (best < kLmMaxMse && !(second < 1.5f * best + 60.0f)) {
+                    dN[0] = 2 * (bx - R); dN[1] = 2 * (by - R); foundN = true;
+                }
+            }
+            if (!foundP) {
+                bestOf(costP, bx, by, best, second);
+                if (best < kLmMaxMse && !(second < 1.5f * best + 60.0f)) {
+                    dP[0] = 2 * (bx - R); dP[1] = 2 * (by - R); foundP = true;
                 }
             }
         }
 
-        // Ambiguity test: if a clearly different position fits nearly as well
-        // (repeating or spinning shapes), a long vector would be a guess. Leave
-        // the blob to DIS instead.
-        Mat rest = res.clone();
-        rest(cv::Rect(lx - 8, ly - 8, 17, 17) & cv::Rect(0, 0, res.cols, res.rows)).setTo(1e30f);
-        double second = 0.0;
-        cv::minMaxLoc(rest, &second);
-        if (second < 1.5 * bestScore + 60.0) continue;
-
-        // Refine at full resolution.
-        double bestSad = -1.0;
-        int bx = 0, by = 0;
-        for (int dy = cy - 2; dy <= cy + 2; ++dy) {
-            for (int dx = cx - 2; dx <= cx + 2; ++dx) {
-                if (x0 + dx < 0 || y0 + dy < 0 || x1 + dx > W || y1 + dy > H) continue;
-                const double sad = cv::norm(tpl, other(roi + cv::Point(dx, dy)), cv::NORM_L1, mask);
-                if (bestSad < 0.0 || sad < bestSad) { bestSad = sad; bx = dx; by = dy; }
-            }
-        }
-        if (bestSad < 0.0 || bx * bx + by * by < 64) continue;
-
-        // Per-pixel test: accept only where the match is good and beats DIS.
-        Mat inside, diff, newErr, oldErr, weight;
-        mask.convertTo(inside, CV_32F, 1.0 / 255.0);
-        cv::absdiff(tpl, other(roi + cv::Point(bx, by)), diff);
-        diff.convertTo(newErr, CV_32F);
-        errOld(roi).convertTo(oldErr, CV_32F);
-        cv::multiply(newErr, inside, newErr);
-        cv::multiply(oldErr, inside, oldErr);
-        cv::boxFilter(newErr, newErr, -1, cv::Size(5, 5));
-        cv::boxFilter(oldErr, oldErr, -1, cv::Size(5, 5));
-        cv::boxFilter(inside, weight, -1, cv::Size(5, 5));
-
-        for (int y = 0; y < roi.height; ++y) {
-            const uchar* m = mask.ptr<uchar>(y);
-            const float* en = newErr.ptr<float>(y);
-            const float* eo = oldErr.ptr<float>(y);
-            const float* w = weight.ptr<float>(y);
-            cv::Vec2f* f = flow.ptr<cv::Vec2f>(y0 + y) + x0;
-            uchar* v = valid.ptr<uchar>(y0 + y) + x0;
-            const float* a = alpha.empty() ? nullptr : alpha.ptr<float>(y0 + y) + x0;
-            for (int x = 0; x < roi.width; ++x) {
-                if (!m[x] || (a && a[x] > kOverlayInvalidAlpha)) continue;
-                const float e = en[x] / std::max(w[x], 1e-6f);
-                const float o = eo[x] / std::max(w[x], 1e-6f);
-                if (e < kLmMaxErr && e < 0.5f * o) {
-                    f[x] = cv::Vec2f(static_cast<float>(bx), static_cast<float>(by));
-                    v[x] = 255;
+        // 3) Refine at full resolution around the coarse guess (wider for longer vectors:
+        //    the joint search assumed constant velocity) and write the result.
+        auto refineAndAccept = [&](const Mat& other, const Mat& errOld, int gx, int gy,
+                                   Mat& flow, Mat& valid) {
+            const int len2 = gx * gx + gy * gy;
+            const int rr = std::clamp(2 + static_cast<int>(0.10f * std::sqrt(static_cast<float>(len2))), 2, 8);
+            double bestSad = -1.0;
+            int bx = 0, by = 0;
+            for (int dy = gy - rr; dy <= gy + rr; ++dy) {
+                for (int dx = gx - rr; dx <= gx + rr; ++dx) {
+                    if (x0 + dx < 0 || y0 + dy < 0 || x1 + dx > W || y1 + dy > H) continue;
+                    const double sad = cv::norm(tpl, other(roi + cv::Point(dx, dy)), cv::NORM_L1, mask);
+                    if (bestSad < 0.0 || sad < bestSad) { bestSad = sad; bx = dx; by = dy; }
                 }
             }
+            if (bestSad < 0.0 || bx * bx + by * by < 64) return;   // DIS is fine below 8 px
+            growAndWrite(roi, mask, other, errOld, bx, by, flow, valid);
+        };
+        if (foundN) refineAndAccept(next, errN, dN[0], dN[1], fwd,  fwdValid);
+        if (foundP) refineAndAccept(prev, errP, dP[0], dP[1], back, backValid);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refill of guessed vectors
+// ---------------------------------------------------------------------------
+
+// The motions that occur over and over in the frame (background, a camera-tracked layer, a big
+// moving object ...): peaks of the 2-D histogram of the measured vectors.
+static std::vector<cv::Vec2f> findMotionModes(const Mat& flow, const Mat& measured, float* coverage) {
+    const int W = flow.cols, H = flow.rows;
+    const int range = std::max(16, static_cast<int>(0.35f * static_cast<float>(std::max(W, H))));
+    const int half = static_cast<int>(static_cast<float>(range) / kRefillModeBin);
+    const int nb = 2 * half + 1;
+    Mat hist = Mat::zeros(nb, nb, CV_32F);
+    for (int y = 1; y < H; y += 3) {
+        const uchar* m = measured.ptr<uchar>(y);
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        for (int x = 1; x < W; x += 3) {
+            if (!m[x]) continue;
+            const int ix = cvRound(f[x][0] / kRefillModeBin) + half;
+            const int iy = cvRound(f[x][1] / kRefillModeBin) + half;
+            if (ix >= 0 && ix < nb && iy >= 0 && iy < nb) hist.at<float>(iy, ix) += 1.0f;
         }
     }
+    cv::boxFilter(hist, hist, -1, cv::Size(3, 3), cv::Point(-1, -1), false);   // un-normalised: merge neighbouring bins
+    std::vector<cv::Vec2f> modes;
+    for (int i = 0; i < kRefillMaxModes; ++i) {
+        double peak; cv::Point at;
+        cv::minMaxLoc(hist, nullptr, &peak, nullptr, &at);
+        if (peak < kRefillModeMin) break;
+        modes.emplace_back(static_cast<float>(at.x - half) * kRefillModeBin, static_cast<float>(at.y - half) * kRefillModeBin);
+        const cv::Rect kill(std::max(0, at.x - 2), std::max(0, at.y - 2),
+                            std::min(nb, at.x + 3) - std::max(0, at.x - 2), std::min(nb, at.y + 3) - std::max(0, at.y - 2));
+        hist(kill).setTo(0);
+    }
+    // A bin is 2 px wide, but on textured ground a vector that is 1 px off already mismatches
+    // badly: refine every mode to the mean of the measured vectors that belong to it.
+    for (cv::Vec2f& m : modes) {
+        double sx = 0.0, sy = 0.0;
+        int n = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            sx = sy = 0.0; n = 0;
+            for (int y = 1; y < H; y += 3) {
+                const uchar* mm = measured.ptr<uchar>(y);
+                const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+                for (int x = 1; x < W; x += 3) {
+                    if (!mm[x]) continue;
+                    if (std::fabs(f[x][0] - m[0]) <= 2.5f && std::fabs(f[x][1] - m[1]) <= 2.5f) { sx += f[x][0]; sy += f[x][1]; ++n; }
+                }
+            }
+            if (n > 0) m = cv::Vec2f(static_cast<float>(sx / n), static_cast<float>(sy / n));
+        }
+    }
+    // How much of the measured field do the modes explain? A scene made of a few layers: nearly
+    // all of it. A continuous field (camera moving over a road, zoom, rotation): little, and
+    // then "dominant motions" say nothing about the pixels in between.
+    int total = 0, explained = 0;
+    for (int y = 1; y < H; y += 3) {
+        const uchar* mm = measured.ptr<uchar>(y);
+        const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+        for (int x = 1; x < W; x += 3) {
+            if (!mm[x]) continue;
+            ++total;
+            for (const cv::Vec2f& m : modes)
+                if (std::fabs(f[x][0] - m[0]) <= 2.5f && std::fabs(f[x][1] - m[1]) <= 2.5f) { ++explained; break; }
+        }
+    }
+    if (coverage) *coverage = total > 0 ? static_cast<float>(explained) / static_cast<float>(total) : 0.0f;
+    return modes;
+}
+
+// curr / other / opposite : full-resolution gray frames; `other` is the frame `flow` points into,
+//                           `opposite` the one on the other side of curr (constant velocity)
+// measured                : pixels whose vector was measured (not guessed); the only donors
+// guessed                 : pixels that were rejected and then given a copied / mirrored vector
+// alpha                   : overlay alpha (may be empty); overlay blocks are left alone
+static void refillGuessed(const Mat& curr, const Mat& other, const Mat& opposite, const Mat& measured,
+                          const Mat& guessed, const Mat& alpha, Mat& flow) {
+    const int W = flow.cols;
+    const int H = flow.rows;
+    const int B = kRefillBlock;
+    if (W < 8 * B || H < 8 * B) return;
+
+    static const int kDir[8][2] = { {1,0}, {-1,0}, {0,1}, {0,-1}, {1,1}, {-1,-1}, {1,-1}, {-1,1} };
+    static const int kRad[5] = { 8, 16, 32, 48, 72 };
+    constexpr int kMaxCand = 6;
+
+    // Mean abs difference between curr and `img` sampled at (x + sgn*vx, y + sgn*vy), 4x4 samples.
+    auto sampleCost = [&](const Mat& img, int cx, int cy, float vx, float vy, float sgn) {
+        float sum = 0.0f;
+        for (int j = -3; j <= 3; j += 2) {
+            for (int i = -3; i <= 3; i += 2) {
+                const int px = std::clamp(cx + i, 0, W - 1);
+                const int py = std::clamp(cy + j, 0, H - 1);
+                const float fx = static_cast<float>(px) + sgn * vx;
+                const float fy = static_cast<float>(py) + sgn * vy;
+                float diff = 40.0f;                                          // outside: no evidence
+                if (fx >= 0.0f && fy >= 0.0f && fx <= static_cast<float>(W - 1) && fy <= static_cast<float>(H - 1)) {
+                    const int ix = std::min(static_cast<int>(fx), W - 2);
+                    const int iy = std::min(static_cast<int>(fy), H - 2);
+                    const float ax = fx - static_cast<float>(ix);
+                    const float ay = fy - static_cast<float>(iy);
+                    const uchar* p0 = img.ptr<uchar>(iy) + ix;
+                    const uchar* p1 = img.ptr<uchar>(iy + 1) + ix;
+                    const float o = (p0[0] * (1.0f - ax) + p0[1] * ax) * (1.0f - ay) +
+                                    (p1[0] * (1.0f - ax) + p1[1] * ax) * ay;
+                    diff = std::min(std::fabs(static_cast<float>(curr.at<uchar>(py, px)) - o), 40.0f);
+                }
+                sum += diff;
+            }
+        }
+        return sum * (1.0f / 16.0f);
+    };
+    // A vector is judged by the better of the two frames: a pixel hidden in one of them
+    // (occlusion) is still visible in the other.
+    auto cost = [&](int cx, int cy, float vx, float vy) {
+        return std::min(sampleCost(other, cx, cy, vx, vy, 1.0f), sampleCost(opposite, cx, cy, vx, vy, -1.0f));
+    };
+
+    float coverage = 0.0f;
+    const std::vector<cv::Vec2f> modes = findMotionModes(flow, measured, &coverage);
+    if (coverage < kRefillMinCoverage) return;          // not a layered scene: leave the guesses alone
+    const int bw = (W + B - 1) / B;
+    const int bh = (H + B - 1) / B;
+    cv::parallel_for_(cv::Range(0, bh), [&](const cv::Range& range) {
+        for (int by = range.start; by < range.end; ++by) {
+            for (int bx = 0; bx < bw; ++bx) {
+                const int x0 = bx * B, y0 = by * B;
+                const int x1 = std::min(W, x0 + B), y1 = std::min(H, y0 + B);
+                int nGuessed = 0, gx = -1, gy = -1;
+                for (int y = y0; y < y1; ++y)
+                    for (int x = x0; x < x1; ++x)
+                        if (guessed.at<uchar>(y, x)) { if (gx < 0) { gx = x; gy = y; } ++nGuessed; }
+                if (nGuessed < kRefillMinGuessed) continue;
+                const int cx = x0 + B / 2, cy = y0 + B / 2;
+                if (!alpha.empty() && alpha.at<float>(cy, cx) > 0.1f) continue;
+
+                const cv::Vec2f def = flow.at<cv::Vec2f>(gy, gx);
+                const float defCost = cost(cx, cy, def[0], def[1]);
+                if (defCost < kRefillOkCost) continue;                       // the guess already explains it
+
+                // Vectors measured around the block, grouped.
+                cv::Vec2f cand[kMaxCand];
+                int support[kMaxCand];
+                int nc = 0;
+                for (int ri = 0; ri < 5; ++ri) {
+                    for (int di = 0; di < 8; ++di) {
+                        const int sx = cx + kDir[di][0] * kRad[ri];
+                        const int sy = cy + kDir[di][1] * kRad[ri];
+                        if (sx < 0 || sy < 0 || sx >= W || sy >= H || !measured.at<uchar>(sy, sx)) continue;
+                        const cv::Vec2f c = flow.at<cv::Vec2f>(sy, sx);
+                        int k = 0;
+                        for (; k < nc; ++k) {
+                            const float tol = std::max(1.5f, 0.12f * (std::fabs(cand[k][0]) + std::fabs(cand[k][1])));
+                            if (std::fabs(c[0] - cand[k][0]) + std::fabs(c[1] - cand[k][1]) <= tol) break;
+                        }
+                        if (k < nc) ++support[k];
+                        else if (nc < kMaxCand) { cand[nc] = c; support[nc] = 1; ++nc; }
+                    }
+                }
+                // Candidates: the frame-wide dominant motions, and vectors measured nearby that
+                // at least two samples agree on (a lone odd vector proves nothing).
+                cv::Vec2f bestV(0.0f, 0.0f);
+                bool have = false;
+                float bestCost = kRefillMaxCost;
+                auto consider = [&](const cv::Vec2f& v) {
+                    const float c = cost(cx, cy, v[0], v[1]);
+                    if (c < bestCost) { bestCost = c; bestV = v; have = true; }
+                };
+                for (const cv::Vec2f& m : modes) consider(m);
+                consider(cv::Vec2f(0.0f, 0.0f));
+                for (int k = 0; k < nc; ++k)
+                    if (support[k] >= kRefillMinSupport) consider(cand[k]);
+                if (!have || !(bestCost < defCost - kRefillMargin) || !(bestCost < kRefillRel * defCost)) continue;
+
+                for (int y = y0; y < y1; ++y)
+                    for (int x = x0; x < x1; ++x)
+                        if (guessed.at<uchar>(y, x)) flow.at<cv::Vec2f>(y, x) = bestV;
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1888,11 +2287,20 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         cache.backCheck = backCheckS;
         cache.valid = true;
 
+        // Hard cut between the frames? Then that direction has no valid motion at all.
+        const bool fwdCut  = detectSceneCut(currS, nextS, fwdS);
+        const bool backCut = detectSceneCut(currS, prevS, backS);
+        const bool anyCut  = fwdCut || backCut;
+
         // Back to full resolution (vectors scaled to full-resolution pixels).
-        const Mat flowFwd       = upscaleFlow(fwdS,       width, height);
-        const Mat flowBack      = upscaleFlow(backS,      width, height);
-        const Mat flowFwdCheck  = upscaleFlow(fwdCheckS,  width, height);
-        const Mat flowBackCheck = upscaleFlow(backCheckS, width, height);
+        // Across a cut the raw flow is garbage: replace it by "no motion" so no later stage
+        // (overlay detection, fast-motion fit, ...) can learn from it.
+        Mat flowFwd       = upscaleFlow(fwdS,       width, height);
+        Mat flowBack      = upscaleFlow(backS,      width, height);
+        Mat flowFwdCheck  = upscaleFlow(fwdCheckS,  width, height);
+        Mat flowBackCheck = upscaleFlow(backCheckS, width, height);
+        if (fwdCut)  { flowFwd  = Mat::zeros(flowFwd.size(),  CV_32FC2); flowFwdCheck  = Mat::zeros(flowFwd.size(),  CV_32FC2); }
+        if (backCut) { flowBack = Mat::zeros(flowBack.size(), CV_32FC2); flowBackCheck = Mat::zeros(flowBack.size(), CV_32FC2); }
 
         // Placeholder mapping: higher sensitivity = stricter consistency check
         // (4.0 px tolerance at 0.0, 0.5 px at 1.0). Adjust to taste.
@@ -1909,6 +2317,10 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
                           gFast ? &fwdOff : nullptr, offMaxMag2);
         consistencyFilter(flowBack, flowBackCheck, thresh, maxMag2, backOk, backValid,
                           gFast ? &backOff : nullptr, offMaxMag2);
+
+        // A cut direction owns no vectors: nothing is valid, nothing may be borrowed into it.
+        if (fwdCut)  { fwdOk.setTo(0);  fwdValid.setTo(0);  if (gFast) fwdOff.setTo(0); }
+        if (backCut) { backOk.setTo(0); backValid.setTo(0); if (gFast) backOff.setTo(0); }
 
         // 1) Fit the camera model from *measured* vectors only (before any
         //    filling), so borrowed or guessed vectors cannot bias it.
@@ -1972,13 +2384,16 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         // 1b) Large jumps DIS lost. Done after the camera fit (so it cannot bias
         //     it) and before the fills (so they do not guess over these pixels).
         //     Matched vectors are not subject to kMaxMagFrac.
-        if (gLargeMotion) {
-            matchLargeMotion(currGray, nextGray, prevGray, flowFwd,  alphaEff, fwdOk,  fwdValid);
-            matchLargeMotion(currGray, prevGray, nextGray, flowBack, alphaEff, backOk, backValid);
+        if ((gLargeMotion || kAutoMoverRecovery) && !anyCut) {
+            recoverMovers(currGray, prevGray, nextGray, flowFwd, flowBack, alphaEff,
+                          fwdOk, fwdValid, backOk, backValid);
         }
 
+        // Vectors measured so far; everything the fills below add is a guess.
+        const Mat fwdMeasured = fwdValid.clone(), backMeasured = backValid.clone();
+
         // 2) Borrow from the other direction where only one passed.
-        if (kUseCrossFill) {
+        if (kUseCrossFill && !anyCut) {
             if (gFast) crossFillScaled(fwdOk, fwdValid, backOk, backValid, offPmF, offPmB);
             else       crossFill(fwdOk, fwdValid, backOk, backValid);
         }
@@ -2008,6 +2423,17 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         } else {
             fillRejectedNearest(fwdOk,  fwdValid,  kFillMaxDistPx);
             fillRejectedNearest(backOk, backValid, kFillMaxDistPx);
+        }
+
+        // 3b) Check the copied / mirrored guesses against the pixels. Only these: the camera-
+        //     and plane-model fills of step 4 describe continuous fields (a road in perspective)
+        //     that "dominant motions" cannot, and fast-motion recovery validates them itself.
+        if (kUseRefill) {
+            Mat fwdGuess, backGuess, notM;
+            cv::bitwise_not(fwdMeasured, notM);  cv::bitwise_and(fwdValid, notM, fwdGuess);
+            cv::bitwise_not(backMeasured, notM); cv::bitwise_and(backValid, notM, backGuess);
+            if (!fwdCut)  refillGuessed(currGray, nextGray, prevGray, fwdMeasured,  fwdGuess,  alphaEff, fwdOk);
+            if (!backCut) refillGuessed(currGray, prevGray, nextGray, backMeasured, backGuess, alphaEff, backOk);
         }
 
         // 4) Whatever is still rejected (far from any valid vector) gets the
