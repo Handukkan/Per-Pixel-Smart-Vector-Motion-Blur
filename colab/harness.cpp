@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
 
     Java_com_openvectorblur_NativeFlow_initEngine(env, nullptr);
     Java_com_openvectorblur_NativeFlow_configure(env, nullptr, ov, fine, large, fast);
+    // optional 10th argument: "Smooth look" (the app's default is on) low-pass filters the vectors
+    Java_com_openvectorblur_NativeFlow_setSmoothVectors(env, nullptr, (argc > 10 && atoi(argv[10])) ? JNI_TRUE : JNI_FALSE);
 
     char buf[512];
     for (int i = first; i <= last; ++i) {

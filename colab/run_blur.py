@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--overlay", type=int, default=1, choices=[0, 1], help="Overlay tracking (default on)")
     ap.add_argument("--fine", type=int, default=1, choices=[0, 1], help="Fine detail (default on)")
     ap.add_argument("--fast", type=int, default=1, choices=[0, 1], help="Fast motion (default on)")
+    ap.add_argument("--smooth", type=int, default=1, choices=[0, 1], help="Smooth look (default on, like the app)")
     ap.add_argument("--max-side", type=int, default=0, help="downscale so the longest side is at most this (0 = keep)")
     ap.add_argument("--crf", type=int, default=18, help="H.264 quality, lower = better (default 18)")
     ap.add_argument("--preview", type=int, default=None, metavar="FRAME", help="render one frame (0-based) as before|after PNG")
@@ -139,7 +140,7 @@ def main():
     fps = probe_fps(a.video)
     print(f"{n} frames, {w}x{h}, {fps} fps", flush=True)
 
-    flags = [str(a.overlay), str(a.fine), "0", str(a.sens), str(a.fast)]
+    flags = [str(a.overlay), str(a.fine), "0", str(a.sens), str(a.fast), str(a.smooth)]
 
     def flow(s, e):
         run([harness, fdir, str(s), str(e), os.path.join(vdir, "v")] + flags, stdout=subprocess.DEVNULL)
@@ -149,7 +150,7 @@ def main():
         binp = os.path.join(vdir, f"v_{k:05d}.bin")
         vec = np.fromfile(binp, np.float32).reshape(h, w, 4)
         os.remove(binp)
-        return rgb, np.ascontiguousarray(SR.blur(rgb, vec, a.amount, a.samples))
+        return rgb, np.ascontiguousarray(SR.blur(rgb, vec, a.amount, a.samples, bool(a.smooth)))
 
     # ---- preview: one frame, before | after
     if a.preview is not None:
