@@ -118,6 +118,14 @@ def main():
         _create = moderngl.create_standalone_context
         moderngl.create_standalone_context = lambda *p, **k: _create(*p, **{**k, "device_index": int(dev)})
     import shader_render as SR
+
+    def _vao(prog):
+        # Some drivers (NVIDIA) drop attributes a shader never uses (the tile-max pass ignores aTexCoord): pad that slot.
+        try:
+            return SR.ctx.vertex_array(prog, [(SR.vbo, "2f 2f", "aPosition", "aTexCoord")])
+        except KeyError:
+            return SR.ctx.vertex_array(prog, [(SR.vbo, "2f 2x4", "aPosition")])
+    SR.vao = _vao
     print("GL renderer:", SR.ctx.info.get("GL_RENDERER"), flush=True)
 
     t0 = time.time()
