@@ -112,6 +112,11 @@ def main():
 
     # the real shaders, headless (uses the GPU if the EGL driver exposes one, otherwise Mesa software GL)
     sys.path.insert(0, os.path.join(REPO, "tools", "flow-benchmark"))
+    dev = os.environ.get("OVB_EGL_DEVICE")        # set by the notebook's GPU cell: pick this EGL device (the NVIDIA GPU)
+    if dev not in (None, ""):
+        import moderngl
+        _create = moderngl.create_standalone_context
+        moderngl.create_standalone_context = lambda *p, **k: _create(*p, **{**k, "device_index": int(dev)})
     import shader_render as SR
     print("GL renderer:", SR.ctx.info.get("GL_RENDERER"), flush=True)
 
