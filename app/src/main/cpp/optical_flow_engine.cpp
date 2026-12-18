@@ -27,15 +27,18 @@ static cv::Ptr<cv::DISOpticalFlow> disFlow;   // guarded by flowMutex
 
 // DIS runs on frames scaled by this factor, and the flow is upscaled again
 // (vectors multiplied accordingly), so everything after that is unchanged.
-// 0.5 is roughly 4x less work for DIS. Large motions also become smaller in
-// pixels, which DIS handles better. Set to 1.0 for full-resolution flow.
-static constexpr float kFlowScale = 0.5f;
+// MAX QUALITY: 1.0 = full-resolution flow (4x the work of 0.5). Lower it (e.g. 0.5)
+// if it is too slow; large motions become smaller in pixels at lower scales.
+static constexpr float kFlowScale = 1.0f;
 
 // DIS quality knobs. 0 = keep the PRESET_MEDIUM value (fastest).
 // Raising them helps fast motion but slows the flow step a lot.
-// With kFlowScale = 0.5 you can afford e.g. 24 / 8.
-static constexpr int kDisGradientIters    = 0;
-static constexpr int kDisVariationalIters = 0;
+// MAX QUALITY values below. At kFlowScale = 0.5 you could drop to ~24 / 8 for speed.
+static constexpr int kDisGradientIters    = 40;   // MEDIUM default is 25
+static constexpr int kDisVariationalIters = 10;   // MEDIUM default is 5
+static constexpr int kDisPatchSize        = 8;    // 0 = preset default (8)
+static constexpr int kDisPatchStride      = 2;    // 0 = preset default (3); denser = finer flow
+static constexpr int kDisFinestScale      = 0;    // 0 = work at the full-res pyramid level (MEDIUM uses 1)
 
 // Vectors shorter than this are left as they are by the smoothing step
 // (they would come out ~unchanged anyway, and most of a static background
@@ -106,7 +109,9 @@ static constexpr float kGuideSigma = 24.0f;
 // Global-motion (camera) fallback for pixels that are still rejected after the
 // nearest-vector fill (i.e. far from any valid vector).
 static constexpr bool  kUseGlobalFallback = true;
-static constexpr int   kRansacIters       = 96;
+static constexpr int   kRansacIters       = 256;
+static constexpr int   kPlaneRansacIters  = 192;
+static constexpr double kRansacPoints     = 40000.0;   // candidate points subsampled for model fits
 static constexpr int   kMinSamples        = 100;
 static constexpr float kMinInlierFrac     = 0.30f;
 static constexpr float kInlierTolPx       = 1.5f;
@@ -175,7 +180,7 @@ static constexpr float kOffPredBetter    = 0.75f;   // in-frame prediction must 
 
 static constexpr int    kLmDiff       = 20;    // gray levels: "DIS did not explain this pixel"
 static constexpr int    kLmMinArea    = 48;    // smaller blobs are noise (full-res px)
-static constexpr int    kLmMaxBlobs   = 12;    // largest first (limits cost)
+static constexpr int    kLmMaxBlobs   = 24;    // largest first (limits cost)
 static constexpr int    kLmGrowPx     = 24;    // an object is grown this far beyond its matched blob
 static constexpr float  kLmEvidenceMaxAlpha = 0.90f;   // pixels more opaque than this are never movers
 static constexpr float  kLmSearchFrac = 0.45f; // search radius, fraction of longer side
@@ -183,7 +188,7 @@ static constexpr double kLmMinStd     = 8.0;   // flatter templates cannot be lo
 static constexpr float  kLmMaxErr     = 14.0f; // max mean gray error to accept a match
 static constexpr float  kLmMaxMse     = 400.0f; // coarse match error (per pixel, half-res) above which a match is not believed
 
-static inline float flowScaleNow() { return gFine ? 0.75f : kFlowScale; }
+static inline float flowScaleNow() { return gFine ? std::max(kFlowScale, 0.75f) : kFlowScale; }
 static inline float relTolNow()    { return gFine ? 0.03f : kRelTol; }
 static inline float texThreshNow() { return gFine ? 8.0f  : kTextureThresh; }
 
@@ -233,9 +238,10 @@ static bool gSmoothLook = false;   // guarded by flowMutex
 
 static void smoothForLook(Mat& flow) {
     const cv::Size full = flow.size();
-    const double sigma = kSmoothLookSigmaFrac * std::max(full.width, full.height) / 4.0;
+    constexpr int kDown = 2;   // was 4: less detail lost before the low-pass
+    const double sigma = kSmoothLookSigmaFrac * std::max(full.width, full.height) / kDown;
     Mat small;
-    cv::resize(flow, small, cv::Size(std::max(1, full.width / 4), std::max(1, full.height / 4)), 0, 0, cv::INTER_AREA);
+    cv::resize(flow, small, cv::Size(std::max(1, full.width / kDown), std::max(1, full.height / kDown)), 0, 0, cv::INTER_AREA);
     cv::GaussianBlur(small, small, cv::Size(0, 0), sigma);
     cv::resize(small, flow, full, 0, 0, cv::INTER_LINEAR);
 }
@@ -248,6 +254,11 @@ static void applyDisSettings() {
         disFlow->setVariationalRefinementIterations(kDisVariationalIters);
     // Fine detail: let DIS work at the finest pyramid level it is given
     // (MEDIUM stops one level above it, which erases small texture).
+    disFlow->setFinestScale(kDisFinestScale);
+    if (kDisPatchSize > 0)   disFlow->setPatchSize(kDisPatchSize);
+    if (kDisPatchStride > 0) disFlow->setPatchStride(std::min(kDisPatchStride, disFlow->getPatchSize() - 1));
+    disFlow->setUseMeanNormalization(true);
+    disFlow->setUseSpatialPropagation(true);
     if (gFine)
         disFlow->setFinestScale(0);
 }
@@ -540,10 +551,10 @@ static GlobalMotion estimateGlobalMotion(const Mat& flow, const Mat& valid, cons
 
     // Subsample to roughly 12k candidate points.
     const int stride = std::max(1, static_cast<int>(
-        std::sqrt(static_cast<double>(w) * static_cast<double>(h) / 12000.0)));
+        std::sqrt(static_cast<double>(w) * static_cast<double>(h) / kRansacPoints)));
 
     std::vector<Sample> pts;
-    pts.reserve(16384);
+    pts.reserve(65536);
     for (int y = stride / 2; y < h; y += stride) {
         const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
         const uchar* vRow = valid.ptr<uchar>(y);
@@ -709,10 +720,10 @@ static PlaneMotion estimatePlaneMotion(const Mat& flow, const Mat& valid, const 
     const int w = flow.cols;
     const int h = flow.rows;
     const int stride = std::max(1, static_cast<int>(
-        std::sqrt(static_cast<double>(w) * static_cast<double>(h) / 12000.0)));
+        std::sqrt(static_cast<double>(w) * static_cast<double>(h) / kRansacPoints)));
 
     std::vector<PSample> pts;
-    pts.reserve(16384);
+    pts.reserve(65536);
     for (int y = stride / 2; y < h; y += stride) {
         const cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
         const uchar* vRow = valid.ptr<uchar>(y);
@@ -743,7 +754,7 @@ static PlaneMotion estimatePlaneMotion(const Mat& flow, const Mat& valid, const 
     double bestH[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     int bestCount = 0;
 
-    for (int it = 0; it < 64; ++it) {
+    for (int it = 0; it < kPlaneRansacIters; ++it) {
         int idx[4];
         for (int k = 0; k < 4; ++k) idx[k] = static_cast<int>(next() % static_cast<uint32_t>(n));
         if (idx[0] == idx[1] || idx[0] == idx[2] || idx[0] == idx[3] ||
@@ -908,7 +919,7 @@ static PlaneMotion fitFastPlane(const Mat& rawFlow, const Mat& offMask, const Ma
 
 // Context maps (distances to nearby structure) do not need pixel precision, so they
 // are computed on a grid sampled every kCtxStep pixels and expanded back.
-static constexpr int kCtxStep = 4;
+static constexpr int kCtxStep = 2;
 
 // distanceTransform to the nearest zero pixel of `src` (255 = not a source); returns
 // 1e9 everywhere if there is no source at all.
