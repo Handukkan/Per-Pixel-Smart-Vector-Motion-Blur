@@ -3,7 +3,7 @@
   <img src="logo/logo (1).svg" width="160" alt="OpenVectorBlur logo">
 </p>
 
-<h1 align="center">OpenVectorBlur</h1>
+<h1 align="center">OpenVectorBlur ULTRA</h1>
 
 **Per-pixel smart vector motion blur for Android.**
 
