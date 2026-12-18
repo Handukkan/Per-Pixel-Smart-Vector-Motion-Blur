@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.hikkiv.openvectorblur"
+    namespace = "com.hikkiv.openvectorblurhd"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.hikkiv.openvectorblur"
+        applicationId = "com.hikkiv.openvectorblurhd"
         minSdk = 26
         targetSdk = 34
         versionCode = 4
