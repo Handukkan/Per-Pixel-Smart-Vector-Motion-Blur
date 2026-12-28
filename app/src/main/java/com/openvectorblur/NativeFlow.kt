@@ -24,6 +24,12 @@ object NativeFlow {
         fastMotion: Boolean
     )
 
+    /** Average time per stage of the flow engine since the last call, e.g. "DIS=640 movers=210 ... | total=1100 ms". */
+    external fun timingReport(): String
+
+    /** Rec.601 luma of [pixels] RGBA pixels in the direct buffer [rgba] into [gray] (native, no copy). */
+    external fun rgbaToGray(rgba: java.nio.ByteBuffer, gray: ByteArray, pixels: Int)
+
     /** Low-pass filters the output vectors for the shader's smooth look. Does not reset the flow cache. */
     external fun setSmoothVectors(on: Boolean)
 

@@ -300,6 +300,7 @@ object VideoBlurProcessor {
             var lastPreviewMs = 0L
             var flowMs = 0L
             var renderMs = 0L
+            var decodeMs = 0L
 
             while (true) {
                 checkActive()
@@ -364,8 +365,10 @@ object VideoBlurProcessor {
                     val elapsed = max(1L, SystemClock.elapsedRealtime() - startMs)
                     log.d(
                         "Frame $frameNo / ${if (total > 0) total.toString() else "?"} " +
-                            "(flow=${flowMs}ms, render=${renderMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
+                            "(flow=${flowMs}ms, render=${renderMs}ms, decode=${decodeMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
                     )
+                    val stages = NativeFlow.timingReport()
+                    if (stages.isNotEmpty()) log.d("Flow stages (ms/frame): $stages")
                 }
 
                 if (!hasNext) break
@@ -374,7 +377,9 @@ object VideoBlurProcessor {
                 prev = curr
                 curr = next
                 next = recycled
+                val tDec = SystemClock.elapsedRealtime()
                 hasNext = dec.readNext(next)
+                decodeMs = SystemClock.elapsedRealtime() - tDec
             }
 
             step = "finalize video (drain encoder, end of stream)"
@@ -1289,7 +1294,6 @@ void main() {
         private val frameSemaphore = Semaphore(0)
         private val stMatrix = FloatArray(16)
         private val bufferInfo = MediaCodec.BufferInfo()
-        private val scratch = ByteArray(width * height * 4)
         private var inputDone = false
         private var outputDone = false
 
@@ -1421,19 +1425,9 @@ void main() {
             GL.glReadPixels(0, 0, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, dst.rgba)
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
 
-            // Rec.601 luma, same bottom-up row order as the RGBA buffer.
+            // Rec.601 luma, same bottom-up row order as the RGBA buffer (native: no copy, no per-pixel JVM work).
             dst.rgba.position(0)
-            dst.rgba.get(scratch)
-            dst.rgba.position(0)
-            val gray = dst.gray
-            var s = 0
-            for (i in gray.indices) {
-                val r = scratch[s].toInt() and 0xFF
-                val g = scratch[s + 1].toInt() and 0xFF
-                val b = scratch[s + 2].toInt() and 0xFF
-                gray[i] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
-                s += 4
-            }
+            NativeFlow.rgbaToGray(dst.rgba, dst.gray, width * height)
             dst.ptsUs = ptsUs
         }
 
