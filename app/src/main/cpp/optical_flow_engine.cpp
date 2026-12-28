@@ -1,5 +1,7 @@
 #include <jni.h>
 
+#include <chrono>
+#include <string>
 #include <algorithm>   // std::clamp (requires C++17), std::min, std::max
 #include <cmath>       // std::isfinite, std::sqrt, std::exp, std::fabs
 #include <cstdint>
@@ -231,14 +233,24 @@ static constexpr int   kOverlayMargin     = 19;
 static constexpr float kSmoothLookSigmaFrac = 0.005f;
 static bool gSmoothLook = false;   // guarded by flowMutex
 
-static void smoothForLook(Mat& flow) {
-    const cv::Size full = flow.size();
-    const double sigma = kSmoothLookSigmaFrac * std::max(full.width, full.height) / 4.0;
-    Mat small;
-    cv::resize(flow, small, cv::Size(std::max(1, full.width / 4), std::max(1, full.height / 4)), 0, 0, cv::INTER_AREA);
-    cv::GaussianBlur(small, small, cv::Size(0, 0), sigma);
-    cv::resize(small, flow, full, 0, 0, cv::INTER_LINEAR);
+// ---------------------------------------------------------------------------
+// Stage timer (cheap: one clock read per stage). NativeFlow.timingReport() returns the average
+// per frame since the last report, so the app log shows where the flow time goes.
+// ---------------------------------------------------------------------------
+enum Stage { S_RESIZE, S_DIS, S_FILTER, S_OVERLAY, S_FAST, S_CAMERA, S_MOVERS, S_FILLS, S_SMOOTH, S_OUTPUT, S_COUNT };
+static const char* const kStageName[S_COUNT] = {
+    "prep", "DIS", "filter", "overlay", "fast", "camera", "movers", "fills", "smooth", "out" };
+static double gStageMs[S_COUNT];                       // guarded by flowMutex
+static int    gStageCalls = 0;
+static std::chrono::steady_clock::time_point gStageLast;
+static inline void stageBegin() { gStageLast = std::chrono::steady_clock::now(); }
+static inline void stageEnd(Stage st) {
+    const auto now = std::chrono::steady_clock::now();
+    gStageMs[st] += std::chrono::duration<double, std::milli>(now - gStageLast).count();
+    gStageLast = now;
 }
+
+static constexpr int kSmoothLookDown = 4;   // the look's low-pass runs at 1/4 size
 
 static void applyDisSettings() {
     disFlow = cv::DISOpticalFlow::create(cv::DISOpticalFlow::PRESET_MEDIUM);
@@ -1420,6 +1432,66 @@ static bool detectSceneCut(const Mat& curr, const Mat& other, const Mat& flow) {
 //                      flow, which is garbage on exactly these objects, so it can mistake part of
 //                      a fast ball for a static logo. A pixel that a verified match moves is not
 //                      static: its alpha is cleared here.
+// ---------------------------------------------------------------------------
+// Masked SSD template search with shared spectra
+// ---------------------------------------------------------------------------
+// cv::matchTemplate(TM_SQDIFF, mask) transforms the whole search image again for every call.
+// recoverMovers searches the same two images once per object, so here the spectra of the
+// image and of image^2 are computed once, and the template's once per object (shared by the
+// next and previous frame). Same quantity as TM_SQDIFF with a mask:
+//   ssd(x, y) = sum m*I^2 - 2 sum m*T*I + sum (m*T)^2        (up to float rounding)
+struct ImageSpectra {
+    cv::Size size;      // image size
+    cv::Size fft;       // padded transform size
+    Mat f1, f2;         // spectra of I and I^2 (CCS packed)
+    bool ready = false;
+    void build(const Mat& u8) {
+        size = u8.size();
+        fft = cv::Size(cv::getOptimalDFTSize(size.width), cv::getOptimalDFTSize(size.height));
+        Mat I, I2, pI = Mat::zeros(fft, CV_32F), pI2 = Mat::zeros(fft, CV_32F);
+        u8.convertTo(I, CV_32F);
+        cv::multiply(I, I, I2);
+        I.copyTo(pI(cv::Rect(0, 0, size.width, size.height)));
+        I2.copyTo(pI2(cv::Rect(0, 0, size.width, size.height)));
+        cv::dft(pI, f1);
+        cv::dft(pI2, f2);
+        ready = true;
+    }
+};
+
+struct TemplateSpectra {
+    cv::Size size;
+    Mat ft, fm;         // spectra of mask*T and of mask
+    double sumT2 = 0.0; // sum (mask*T)^2
+    void build(const Mat& tplU8, const Mat& mask01u8, cv::Size fft) {
+        size = tplU8.size();
+        Mat T, M, TM;
+        tplU8.convertTo(T, CV_32F);
+        mask01u8.convertTo(M, CV_32F, 1.0 / 255.0);
+        cv::multiply(T, M, TM);
+        sumT2 = cv::sum(TM.mul(TM))[0];
+        Mat pT = Mat::zeros(fft, CV_32F), pM = Mat::zeros(fft, CV_32F);
+        TM.copyTo(pT(cv::Rect(0, 0, size.width, size.height)));
+        M.copyTo(pM(cv::Rect(0, 0, size.width, size.height)));
+        cv::dft(pT, ft);
+        cv::dft(pM, fm);
+    }
+};
+
+// res(y, x) = masked SSD of the template placed with its top-left at (x, y) of the image,
+// for every position where it lies completely inside (size (W - tw + 1) x (H - th + 1)).
+static void maskedSsd(const ImageSpectra& img, const TemplateSpectra& tpl, Mat& res) {
+    Mat a, b;
+    cv::mulSpectrums(img.f1, tpl.ft, a, 0, true);
+    cv::mulSpectrums(img.f2, tpl.fm, b, 0, true);
+    cv::addWeighted(a, -2.0, b, 1.0, 0.0, a);
+    Mat full;
+    cv::dft(a, full, cv::DFT_INVERSE | cv::DFT_SCALE | cv::DFT_REAL_OUTPUT);
+    res = full(cv::Rect(0, 0, img.size.width - tpl.size.width + 1,
+                              img.size.height - tpl.size.height + 1)).clone();
+    res += static_cast<float>(tpl.sumT2);
+}
+
 static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
                           const Mat& disFwd, const Mat& disBack, Mat& alpha,
                           Mat& fwd, Mat& fwdValid, Mat& back, Mat& backValid) {
@@ -1478,6 +1550,7 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
     cv::resize(prev, prevH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
     const int R = std::max(8, static_cast<int>(kLmSearchFrac * static_cast<float>(std::max(W, H))) / 2);
     constexpr float kInf = 1e30f;
+    ImageSpectra specN, specP;      // built on first use (many frames never get this far)
 
     // Lowest value of `cost` and the lowest one outside a 17x17 window around it.
     auto bestOf = [](const Mat& cost, int& bx, int& by, float& best, float& second) {
@@ -1627,25 +1700,29 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
         // cost[(dy + R), (dx + R)] = mean squared error of the template placed at displacement
         // (dx, dy) (half-res px) in `otherH`, plus a tiny length penalty so the shortest of
         // equally good positions wins (e.g. along a straight line).
-        auto searchCost = [&](const Mat& otherH, Mat& cost) -> bool {
+        TemplateSpectra tplSpec;
+        bool tplReady = false;
+        auto searchCost = [&](const Mat& otherH, ImageSpectra& spec, Mat& cost) -> bool {
             const int sx0 = std::max(0, half.x - R);
             const int sy0 = std::max(0, half.y - R);
             const int sx1 = std::min(otherH.cols, half.x + half.width + R);
             const int sy1 = std::min(otherH.rows, half.y + half.height + R);
             if (sx1 - sx0 < half.width || sy1 - sy0 < half.height) return false;
+            if (!spec.ready) spec.build(otherH);
+            if (!tplReady) { tplSpec.build(currH(half), maskH, spec.fft); tplReady = true; }
             Mat res;
-            cv::matchTemplate(otherH(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0)), currH(half),
-                              res, cv::TM_SQDIFF, maskH);
+            maskedSsd(spec, tplSpec, res);       // over the whole image; the window is cut below
             cost = Mat(2 * R + 1, 2 * R + 1, CV_32F, cv::Scalar(kInf));
-            for (int y = 0; y < res.rows; ++y) {
+            const int yEnd = sy1 - half.height, xEnd = sx1 - half.width;   // last valid top-left
+            for (int y = sy0; y <= yEnd; ++y) {
                 const float* r = res.ptr<float>(y);
-                const int dy = y + sy0 - half.y;
+                const int dy = y - half.y;
                 if (dy < -R || dy > R) continue;
                 float* c = cost.ptr<float>(dy + R);
-                for (int x = 0; x < res.cols; ++x) {
-                    const int dx = x + sx0 - half.x;
+                for (int x = sx0; x <= xEnd; ++x) {
+                    const int dx = x - half.x;
                     if (dx < -R || dx > R) continue;
-                    c[dx + R] = r[x] / static_cast<float>(count) +
+                    c[dx + R] = std::max(r[x], 0.0f) / static_cast<float>(count) +
                                 0.05f * std::sqrt(static_cast<float>(dx * dx + dy * dy));
                 }
             }
@@ -1653,8 +1730,8 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
         };
 
         Mat costN, costP;
-        const bool haveN = searchCost(nextH, costN);
-        const bool haveP = searchCost(prevH, costP);
+        const bool haveN = searchCost(nextH, specN, costN);
+        const bool haveP = searchCost(prevH, specP, costP);
         if (!haveN || !haveP) continue;                 // object at the frame edge: leave it to DIS
 
         // Full-resolution displacements into next / previous (valid only if `found`).
@@ -2075,6 +2152,43 @@ static void smoothValidVectors(const Mat& in, const Mat& valid, const Mat& guide
     });
 }
 
+// Smooth look: edge-aware smoothing + the look's low-pass, both at 1/kSmoothLookDown size.
+// The look averages the field down by that factor and blurs it right after, so running the
+// (expensive) per-pixel edge-aware filter at full resolution first only did work that the
+// averaging threw away. Here the flow is averaged over its VALID pixels only, filtered at the
+// small size, blurred and scaled back up: roughly kSmoothLookDown^2 times less work.
+static void smoothValidVectorsLowRes(const Mat& in, const Mat& valid, const Mat& guide, Mat& out) {
+    const cv::Size full = in.size();
+    const cv::Size small(std::max(1, full.width / kSmoothLookDown), std::max(1, full.height / kSmoothLookDown));
+
+    Mat masked = Mat::zeros(full, CV_32FC2);
+    in.copyTo(masked, valid);                              // invalid vectors must not leak in
+    Mat validF;
+    valid.convertTo(validF, CV_32F, 1.0 / 255.0);
+
+    Mat flowS, fracS, guideS, validS;
+    cv::resize(masked, flowS, small, 0, 0, cv::INTER_AREA);
+    cv::resize(validF, fracS, small, 0, 0, cv::INTER_AREA);
+    cv::resize(guide,  guideS, small, 0, 0, cv::INTER_AREA);
+
+    // Average over the valid pixels of each block; a block is valid if any of its pixels is.
+    validS = fracS > 0.0f;                                 // CV_8U 0/255
+    Mat chan[2];
+    cv::split(flowS, chan);
+    Mat denom;
+    cv::max(fracS, 1e-6f, denom);
+    cv::divide(chan[0], denom, chan[0]);
+    cv::divide(chan[1], denom, chan[1]);
+    cv::merge(chan, 2, flowS);
+
+    Mat smoothedS;
+    smoothValidVectors(flowS, validS, guideS, smoothedS);
+
+    const double sigma = kSmoothLookSigmaFrac * std::max(full.width, full.height) / kSmoothLookDown;
+    cv::GaussianBlur(smoothedS, smoothedS, cv::Size(0, 0), sigma);
+    cv::resize(smoothedS, out, full, 0, 0, cv::INTER_LINEAR);
+}
+
 // ---------------------------------------------------------------------------
 // JNI
 // ---------------------------------------------------------------------------
@@ -2225,6 +2339,47 @@ Java_com_openvectorblur_NativeFlow_configure(JNIEnv* env, jobject,
     }
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_openvectorblur_NativeFlow_timingReport(JNIEnv* env, jobject) {
+    std::string out;
+    {
+        std::lock_guard<std::mutex> lock(flowMutex);
+        if (gStageCalls > 0) {
+            double total = 0.0;
+            for (int i = 0; i < S_COUNT; ++i) total += gStageMs[i];
+            char buf[48];
+            for (int i = 0; i < S_COUNT; ++i) {
+                std::snprintf(buf, sizeof buf, "%s%s=%.0f", i ? " " : "", kStageName[i], gStageMs[i] / gStageCalls);
+                out += buf;
+            }
+            std::snprintf(buf, sizeof buf, " | total=%.0f ms", total / gStageCalls);
+            out += buf;
+        }
+        for (double& v : gStageMs) v = 0.0;
+        gStageCalls = 0;
+    }
+    return env->NewStringUTF(out.c_str());
+}
+
+// Rec.601 luma of a bottom-up RGBA buffer (the same integer formula the decoder used in Kotlin).
+extern "C" JNIEXPORT void JNICALL
+Java_com_openvectorblur_NativeFlow_rgbaToGray(JNIEnv* env, jobject, jobject rgba, jbyteArray gray, jint pixels) {
+    if (pixels <= 0) return;
+    const jlong cap = env->GetDirectBufferCapacity(rgba);
+    const uint8_t* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rgba));
+    if (!src || cap < static_cast<jlong>(pixels) * 4 || env->GetArrayLength(gray) < pixels) {
+        throwJava(env, "java/lang/IllegalArgumentException", "rgbaToGray: bad buffers");
+        return;
+    }
+    jbyte* dst = static_cast<jbyte*>(env->GetPrimitiveArrayCritical(gray, nullptr));
+    if (!dst) return;
+    for (jint i = 0; i < pixels; ++i) {
+        const uint32_t r = src[4 * i], g = src[4 * i + 1], b = src[4 * i + 2];
+        dst[i] = static_cast<jbyte>((77 * r + 150 * g + 29 * b) >> 8);
+    }
+    env->ReleasePrimitiveArrayCritical(gray, dst, 0);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_setSmoothVectors(JNIEnv*, jobject, jboolean on) {
     std::lock_guard<std::mutex> lock(flowMutex);
@@ -2265,6 +2420,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
             return;
         }
 
+        stageBegin();
         Mat prevGray(height, width, CV_8UC1);
         Mat currGray(height, width, CV_8UC1);
         Mat nextGray(height, width, CV_8UC1);
@@ -2290,6 +2446,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
             nextS = nextGray;
         }
 
+        stageEnd(S_RESIZE);
         // All flows are CV_32FC2 (x, y per pixel). Outputs start empty, so DIS
         // does not treat them as an initial flow.
         Mat fwdS, backS, fwdCheckS, backCheckS;
@@ -2331,6 +2488,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         cache.backCheck = backCheckS;
         cache.valid = true;
 
+        stageEnd(S_DIS);
         // Hard cut between the frames? Then that direction has no valid motion at all.
         // A neighbour that is byte-identical to the current frame (first / last frame of the
         // clip, or a duplicated frame) carries no motion. Treat that side as absent, so its
@@ -2371,6 +2529,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         if (fwdCut)  { fwdOk.setTo(0);  fwdValid.setTo(0);  if (gFast) fwdOff.setTo(0); }
         if (backCut) { backOk.setTo(0); backValid.setTo(0); if (gFast) backOff.setTo(0); }
 
+        stageEnd(S_FILTER);
         // 1) Fit the camera model from *measured* vectors only (before any
         //    filling), so borrowed or guessed vectors cannot bias it.
         // 0) Static overlays: find them, and throw away their flow. Their
@@ -2394,6 +2553,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         Mat texOk;
         if (kUseGlobalFallback || gFast) buildTextureMask(currGray, texOk);
 
+        stageEnd(S_OVERLAY);
         // 0b) Fast-motion recovery: vectors that land outside the frame could not be
         //     checked above. Validate them against a plane model and against the
         //     measured opposite-direction vector (see recoverOffFrame). Each direction
@@ -2419,6 +2579,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
             (void)aF; (void)aB;
         }
 
+        stageEnd(S_FAST);
         GlobalMotion gFwd, gBack;
         PlaneMotion pFwd, pBack;
         if (kUseGlobalFallback) {
@@ -2430,6 +2591,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
             }
         }
 
+        stageEnd(S_CAMERA);
         // 1b) Large jumps DIS lost. Done after the camera fit (so it cannot bias
         //     it) and before the fills (so they do not guess over these pixels).
         //     Matched vectors are not subject to kMaxMagFrac.
@@ -2438,6 +2600,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
                           fwdOk, fwdValid, backOk, backValid);
         }
 
+        stageEnd(S_MOVERS);
         // Vectors measured so far; everything the fills below add is a guess.
         const Mat fwdMeasured = fwdValid.clone(), backMeasured = backValid.clone();
 
@@ -2504,15 +2667,17 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         removeOutlierPatches(fwdOk, fwdMeasured);
         removeOutlierPatches(backOk, backMeasured);
 
+        stageEnd(S_FILLS);
         Mat fwdSmoothed, backSmoothed;
-        smoothValidVectors(fwdOk,  fwdValid,  currGray, fwdSmoothed);
-        smoothValidVectors(backOk, backValid, currGray, backSmoothed);
-
         if (gSmoothLook) {
-            smoothForLook(fwdSmoothed);
-            smoothForLook(backSmoothed);
+            smoothValidVectorsLowRes(fwdOk,  fwdValid,  currGray, fwdSmoothed);
+            smoothValidVectorsLowRes(backOk, backValid, currGray, backSmoothed);
+        } else {
+            smoothValidVectors(fwdOk,  fwdValid,  currGray, fwdSmoothed);
+            smoothValidVectors(backOk, backValid, currGray, backSmoothed);
         }
 
+        stageEnd(S_SMOOTH);
         // Opaque overlay -> no blur on it (text stays sharp); translucent -> partial.
         if (gOverlay) {
             scaleByOpacity(alphaEff, fwdSmoothed);
@@ -2535,6 +2700,8 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
 
         env->SetFloatArrayRegion(outArr, 0, static_cast<jsize>(px * 4),
                                  reinterpret_cast<const jfloat*>(merged.data));
+    stageEnd(S_OUTPUT);
+        ++gStageCalls;
     } catch (const std::exception& e) {   // also catches cv::Exception and bad_alloc
         cache.valid = false;              // never keep a half-finished cache
         if (!env->ExceptionCheck())
