@@ -38,8 +38,13 @@ import java.nio.FloatBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -69,6 +74,7 @@ object VideoBlurProcessor {
     private const val TAG = "OpenVectorBlur"
 
     /** Live export preview throttle: emit when EITHER limit is reached, whichever comes first. */
+    private const val OVERLAP_STAGES = true   // flow of frame i + 1 runs while frame i is rendered / encoded
     private const val PREVIEW_EVERY_N_FRAMES = 5
     private const val PREVIEW_MIN_INTERVAL_MS = 250L
 
@@ -204,6 +210,7 @@ object VideoBlurProcessor {
         var decoder: FrameDecoder? = null
         var renderer: BlurRenderer? = null
         var previewReader: PreviewReader? = null
+        var pipeline: FramePipeline? = null
         var success = false
 
         try {
@@ -277,15 +284,23 @@ object VideoBlurProcessor {
             }
             previewReader = reader
             if (reader != null) log.d("Live preview enabled: ${reader.outW}x${reader.outH}")
-            val vectors = FloatArray(w * h * 4)
+            // While frame i is rendered and encoded, the flow of frame i + 1 is computed on a worker
+            // thread (see FramePipeline); that needs a second vector buffer, so only when it fits.
+            val vectorBytes = w.toLong() * h * 16
+            val overlap = OVERLAP_STAGES && Runtime.getRuntime().maxMemory() >= vectorBytes * 6
+            log.d("Stage overlap (flow of the next frame during render/encode): ${if (overlap) "on" else "off"}")
 
-            step = "decode first frame"
-            var prev: VideoFrame? = null
-            var curr = VideoFrame(w, h)
-            if (!dec.readNext(curr)) throw IllegalStateException("Video contains no decodable frames")
-            step = "decode second frame"
-            var next = VideoFrame(w, h)
-            var hasNext = dec.readNext(next)
+            step = "decode first frames + optical flow of the first frame"
+            val pipe = FramePipeline(
+                w, h, overlap,
+                decode = { f -> dec.readNext(f) },
+                flow = { p, c, n, out ->
+                    NativeFlow.computeBidirectionalVectors(p.gray, c.gray, n.gray, w, h, sensitivity, out)
+                },
+                onStep = { step = it }
+            )
+            pipeline = pipe
+            pipe.begin()
 
             var total = when {
                 info.frameCount > 0 -> info.frameCount
@@ -299,25 +314,19 @@ object VideoBlurProcessor {
             var previewEnabled = reader != null
             var framesSincePreview = 0
             var lastPreviewMs = 0L
-            var flowMs = 0L
             var renderMs = 0L
-            var decodeMs = 0L
 
             while (true) {
                 checkActive()
-                val p = prev ?: curr
-                val n = if (hasNext) next else curr
-                val isLast = !hasNext
+                val curr = pipe.curr
+                val isLast = pipe.isLast
 
-                step = "optical flow (NativeFlow.computeBidirectionalVectors)"
-                val t0 = SystemClock.elapsedRealtime()
-                NativeFlow.computeBidirectionalVectors(p.gray, curr.gray, n.gray, w, h, sensitivity, vectors)
-                val t1 = SystemClock.elapsedRealtime()
+                pipe.startAhead()                       // flow of the next frame, in the background
 
                 step = "GL render (rsmb_vector_blur.frag)"
-                rend.draw(curr.rgba, vectors, blurAmount, samples)
+                val t1 = SystemClock.elapsedRealtime()
+                rend.draw(curr.rgba, pipe.vectors, blurAmount, samples)
                 val t2 = SystemClock.elapsedRealtime()
-                flowMs = t1 - t0
                 renderMs = t2 - t1
                 if (frameNo == 0) drainGlErrors(log, "first frame render")
 
@@ -366,21 +375,14 @@ object VideoBlurProcessor {
                     val elapsed = max(1L, SystemClock.elapsedRealtime() - startMs)
                     log.d(
                         "Frame $frameNo / ${if (total > 0) total.toString() else "?"} " +
-                            "(flow=${flowMs}ms, render=${renderMs}ms, decode=${decodeMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
+                            "(flow=${pipe.flowMs}ms, wait=${pipe.waitMs}ms, render=${renderMs}ms, decode=${pipe.decodeMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
                     )
                     val stages = NativeFlow.timingReport()
                     if (stages.isNotEmpty()) log.d("Flow stages (ms/frame): $stages")
                 }
 
-                if (!hasNext) break
-                step = "decode next frame (after $frameNo rendered)"
-                val recycled = prev ?: VideoFrame(w, h)
-                prev = curr
-                curr = next
-                next = recycled
-                val tDec = SystemClock.elapsedRealtime()
-                hasNext = dec.readNext(next)
-                decodeMs = SystemClock.elapsedRealtime() - tDec
+                if (isLast) break
+                pipe.advance()                          // decode ahead, wait for the flow, next frame
             }
 
             step = "finalize video (drain encoder, end of stream)"
@@ -411,6 +413,7 @@ object VideoBlurProcessor {
             )
             throw asException(t, "Export (step '$step')")
         } finally {
+            releaseQuietly(log, "flow worker") { pipeline?.close() }
             releaseQuietly(log, "live preview reader") { previewReader?.release() }
             releaseQuietly(log, "blur renderer") { renderer?.release() }
             releaseQuietly(log, "frame decoder") { decoder?.release() }
@@ -912,6 +915,129 @@ object VideoBlurProcessor {
         val rgba: ByteBuffer = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
         val gray = ByteArray(width * height)
         var ptsUs = 0L
+    }
+
+    /**
+     * The frame window and the optical-flow scheduling of the export loop.
+     *
+     * [curr] is the frame being rendered and [vectors] its flow. Flow is CPU work, rendering and
+     * encoding are GPU / codec work, so the flow of the following frame is started on a worker
+     * thread ([startAhead]) before the current frame is rendered, and [advance] decodes one more
+     * frame and collects the result. Frame i gets exactly the flow of (i - 1, i, i + 1); the first
+     * frame uses itself as its previous frame and the last one as its next (as before).
+     * All GL work (decode, render, encode) stays on the calling thread.
+     */
+    private class FramePipeline(
+        private val w: Int,
+        private val h: Int,
+        overlap: Boolean,
+        private val decode: (VideoFrame) -> Boolean,
+        private val flow: (prev: VideoFrame, curr: VideoFrame, next: VideoFrame, out: FloatArray) -> Unit,
+        private val onStep: (String) -> Unit = {}
+    ) {
+        var curr: VideoFrame = VideoFrame(w, h)
+            private set
+        var vectors = FloatArray(w * h * 4)
+            private set
+        private var spare: FloatArray = vectors
+        private var nxt: VideoFrame? = null     // frame i + 1
+        private var nxt2: VideoFrame? = null    // frame i + 2
+        private val pool = java.util.ArrayDeque<VideoFrame>()
+        private var exec: ExecutorService? = null
+        private var pending: Future<*>? = null
+        private val bgFlowMs = AtomicLong(0)
+
+        /** Duration of the last flow computation (on the worker when overlapping). */
+        var flowMs = 0L
+            private set
+        /** How long the loop had to wait for that flow after rendering (0 = fully hidden). */
+        var waitMs = 0L
+            private set
+        var decodeMs = 0L
+            private set
+
+        init {
+            if (overlap) {
+                try { spare = FloatArray(w * h * 4) } catch (e: OutOfMemoryError) { spare = vectors }
+            }
+        }
+
+        private val overlapping get() = spare !== vectors
+
+        val isLast: Boolean get() = nxt == null
+
+        private fun decodeInto(): VideoFrame? {
+            val f = pool.pollFirst() ?: VideoFrame(w, h)
+            return if (decode(f)) f else { pool.addFirst(f); null }
+        }
+
+        /** Decodes the first frames and computes the flow of frame 0. */
+        fun begin() {
+            if (!decode(curr)) throw IllegalStateException("Video contains no decodable frames")
+            nxt = decodeInto()
+            nxt2 = if (nxt != null) decodeInto() else null
+            onStep("optical flow (NativeFlow.computeBidirectionalVectors)")
+            val t = SystemClock.elapsedRealtime()
+            flow(curr, curr, nxt ?: curr, vectors)
+            flowMs = SystemClock.elapsedRealtime() - t
+        }
+
+        /** Starts the flow of frame i + 1 in the background (no-op on the last frame / without overlap). */
+        fun startAhead() {
+            val following = nxt ?: return
+            if (!overlapping) return
+            val before = curr
+            val after = nxt2 ?: following
+            val out = spare
+            val ex = exec ?: Executors.newSingleThreadExecutor { r ->
+                Thread(r, "ovb-flow").also { it.isDaemon = true }
+            }.also { exec = it }
+            pending = ex.submit {
+                val t = SystemClock.elapsedRealtime()
+                flow(before, following, after, out)
+                bgFlowMs.set(SystemClock.elapsedRealtime() - t)
+            }
+        }
+
+        /** Call after the current frame is rendered and encoded; moves on to frame i + 1. */
+        fun advance() {
+            val following = nxt ?: throw IllegalStateException("advance() after the last frame")
+            onStep("decode next frame")
+            val tDec = SystemClock.elapsedRealtime()
+            val ahead = if (nxt2 != null) decodeInto() else null      // frame i + 3, while the flow runs
+            decodeMs = SystemClock.elapsedRealtime() - tDec
+
+            onStep("optical flow (NativeFlow.computeBidirectionalVectors)")
+            val job = pending
+            if (job != null) {
+                pending = null
+                val tWait = SystemClock.elapsedRealtime()
+                try {
+                    job.get()
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
+                waitMs = SystemClock.elapsedRealtime() - tWait
+                flowMs = bgFlowMs.get()
+                val done = spare; spare = vectors; vectors = done
+            } else {
+                waitMs = 0L
+                val t = SystemClock.elapsedRealtime()
+                flow(curr, following, nxt2 ?: following, vectors)      // the render of curr is done
+                flowMs = SystemClock.elapsedRealtime() - t
+            }
+
+            pool.addLast(curr)          // its gray was used by the flow above, its rgba by the render
+            curr = following
+            nxt = nxt2
+            nxt2 = ahead
+        }
+
+        fun close() {
+            exec?.shutdownNow()
+            exec = null
+            pending = null
+        }
     }
 
     // ---------------------------------------------------------------------------------------
