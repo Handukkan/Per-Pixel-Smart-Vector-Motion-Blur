@@ -293,6 +293,7 @@ object VideoBlurProcessor {
                 else -> 0
             }
             log.d("Frames to process: ${if (total > 0) total.toString() else "unknown"}")
+            NativeFlow.timingReport()   // drop stage timings left over from preview runs
 
             var progressOk = reportProgress(onProgress, 0, progressText(0, total, 0), log)
             var previewEnabled = reader != null
