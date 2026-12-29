@@ -107,6 +107,9 @@ object VideoBlurProcessor {
     /** Soft, NSMB-like blur: smoothed vectors and a plain average along them, no layering. */
     @Volatile var smoothLook = true
 
+    /** Run the flow engine on smaller frames (automatic size). Same look, several times faster. */
+    @Volatile var fastEngine = true
+
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
             synchronized(this) {
@@ -120,9 +123,10 @@ object VideoBlurProcessor {
         }
         NativeFlow.configure(overlayTracking, fineDetail, largeMotion, fastMotion)
         NativeFlow.setSmoothVectors(smoothLook)
+        NativeFlow.setEngineDownscale(if (fastEngine) 0 else 1)
         log.d(
             "Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail " +
-                "largeMotion=$largeMotion fastMotion=$fastMotion smoothLook=$smoothLook"
+                "largeMotion=$largeMotion fastMotion=$fastMotion smoothLook=$smoothLook fastEngine=$fastEngine"
         )
     }
 
@@ -274,7 +278,11 @@ object VideoBlurProcessor {
             step = "create GL resources (quad, blur shader, decoder)"
             val q = Quad(); quad = q
             val dec = FrameDecoder(context, uri, info, q, -1L, log); decoder = dec
-            val rend = BlurRenderer(context, w, h, q); renderer = rend
+            val gridSize = NativeFlow.flowSize(w, h)               // what the engine will produce
+            val fw = gridSize ushr 16
+            val fh = gridSize and 0xFFFF
+            log.d("Flow grid: ${fw}x$fh for a ${w}x$h video (engine size ${if (fw == w) "full" else "1/${"%.1f".format(Locale.US, w.toFloat() / fw)}"})")
+            val rend = BlurRenderer(context, w, h, fw, fh, q); renderer = rend
             log.d("Blur shader (fullscreen.vert + rsmb_vector_blur.frag) compiled and linked")
             val reader = try {
                 PreviewReader(w, h, PREVIEW_MAX_DIM)
@@ -286,13 +294,13 @@ object VideoBlurProcessor {
             if (reader != null) log.d("Live preview enabled: ${reader.outW}x${reader.outH}")
             // While frame i is rendered and encoded, the flow of frame i + 1 is computed on a worker
             // thread (see FramePipeline); that needs a second vector buffer, so only when it fits.
-            val vectorBytes = w.toLong() * h * 16
+            val vectorBytes = fw.toLong() * fh * 16
             val overlap = OVERLAP_STAGES && Runtime.getRuntime().maxMemory() >= vectorBytes * 6
             log.d("Stage overlap (flow of the next frame during render/encode): ${if (overlap) "on" else "off"}")
 
             step = "decode first frames + optical flow of the first frame"
             val pipe = FramePipeline(
-                w, h, overlap,
+                w, h, fw, fh, overlap,
                 decode = { f -> dec.readNext(f) },
                 flow = { p, c, n, out ->
                     NativeFlow.computeBidirectionalVectors(p.gray, c.gray, n.gray, w, h, sensitivity, out)
@@ -531,12 +539,15 @@ object VideoBlurProcessor {
 
             step = "create GL resources (quad, blur shader, FBO)"
             val q = Quad(); quad = q
-            val rend = BlurRenderer(context, w, h, q); renderer = rend
+            val gridSize = NativeFlow.flowSize(w, h)
+            val fw = gridSize ushr 16
+            val fh = gridSize and 0xFFFF
+            val rend = BlurRenderer(context, w, h, fw, fh, q); renderer = rend
             val tgt = OffscreenTarget(w, h); target = tgt
             checkActive()
 
             step = "optical flow (NativeFlow.computeBidirectionalVectors)"
-            val vectors = FloatArray(w * h * 4)
+            val vectors = FloatArray(fw * fh * 4)
             val t0 = SystemClock.elapsedRealtime()
             NativeFlow.computeBidirectionalVectors(prevFrame.gray, currFrame.gray, nextFrame.gray, w, h, sensitivity, vectors)
             val flowMs = SystemClock.elapsedRealtime() - t0
@@ -930,6 +941,8 @@ object VideoBlurProcessor {
     private class FramePipeline(
         private val w: Int,
         private val h: Int,
+        private val flowW: Int,         // grid of the vectors (the engine may work on smaller frames)
+        private val flowH: Int,
         overlap: Boolean,
         private val decode: (VideoFrame) -> Boolean,
         private val flow: (prev: VideoFrame, curr: VideoFrame, next: VideoFrame, out: FloatArray) -> Unit,
@@ -937,7 +950,7 @@ object VideoBlurProcessor {
     ) {
         var curr: VideoFrame = VideoFrame(w, h)
             private set
-        var vectors = FloatArray(w * h * 4)
+        var vectors = FloatArray(flowW * flowH * 4)
             private set
         private var spare: FloatArray = vectors
         private var nxt: VideoFrame? = null     // frame i + 1
@@ -958,7 +971,7 @@ object VideoBlurProcessor {
 
         init {
             if (overlap) {
-                try { spare = FloatArray(w * h * 4) } catch (e: OutOfMemoryError) { spare = vectors }
+                try { spare = FloatArray(flowW * flowH * 4) } catch (e: OutOfMemoryError) { spare = vectors }
             }
         }
 
@@ -1241,7 +1254,16 @@ void main() {
     // Blur renderer (frame N only + RGBA16F motion vectors)
     // ---------------------------------------------------------------------------------------
 
-    private class BlurRenderer(context: Context, private val w: Int, private val h: Int, private val quad: Quad) {
+    /**
+     * [w] x [h] is the frame; [fw] x [fh] the grid of the motion vectors (the engine may work on
+     * smaller frames; the shader scales vectors by frameSize / flowSize), vectors in grid pixels.
+     */
+    private class BlurRenderer(
+        context: Context,
+        private val w: Int, private val h: Int,
+        private val fw: Int, private val fh: Int,
+        private val quad: Quad
+    ) {
         private val program = linkProgram(
             readAsset(context, "fullscreen.vert"),
             readAsset(context, "rsmb_vector_blur.frag")
@@ -1264,23 +1286,23 @@ void main() {
         private val locTileSrc = GL.glGetUniformLocation(tileProgram, "uSrc")
         private val locTileEdge = GL.glGetUniformLocation(tileProgram, "uTile")
         private val locTileAxis = GL.glGetUniformLocation(tileProgram, "uAxis")
-        private val tile = (max(w, h) / 48).coerceIn(16, 64)
-        private val tilesX = (w + tile - 1) / tile
-        private val tilesY = (h + tile - 1) / tile
+        private val tile = (max(fw, fh) / 48).coerceIn(16, 64)
+        private val tilesX = (fw + tile - 1) / tile
+        private val tilesY = (fh + tile - 1) / tile
 
         private val frameTex = createStorageTexture(w, h, GL.GL_RGBA8, GL.GL_LINEAR)
-        private val vectorTex = createStorageTexture(w, h, GL.GL_RGBA16F, GL.GL_NEAREST)
-        private val tileTexX = createStorageTexture(tilesX, h, GL.GL_RGBA16F, GL.GL_NEAREST)       // reduced along x
+        private val vectorTex = createStorageTexture(fw, fh, GL.GL_RGBA16F, GL.GL_NEAREST)
+        private val tileTexX = createStorageTexture(tilesX, fh, GL.GL_RGBA16F, GL.GL_NEAREST)      // reduced along x
         private val tileTexXY = createStorageTexture(tilesX, tilesY, GL.GL_RGBA16F, GL.GL_NEAREST) // then along y
         private val tileFboX = createFloatFbo(tileTexX, "tile-x")
         private val tileFboXY = createFloatFbo(tileTexXY, "tile-xy")
         private val vectorBuf: FloatBuffer =
-            ByteBuffer.allocateDirect(w * h * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            ByteBuffer.allocateDirect(fw * fh * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
         // Median of a sparse sample of the vector field = the motion of the picture as a whole
         // (camera motion). The shader treats whatever moves differently from it as being in front.
-        private val domStep = max(1, Math.sqrt(w.toDouble() * h / 4096.0).toInt())
-        private val domScratch = FloatArray(((w + domStep - 1) / domStep) * ((h + domStep - 1) / domStep))
+        private val domStep = max(1, Math.sqrt(fw.toDouble() * fh / 4096.0).toInt())
+        private val domScratch = FloatArray(((fw + domStep - 1) / domStep) * ((fh + domStep - 1) / domStep))
         private val dominant = FloatArray(4)
 
         private fun createFloatFbo(texture: Int, what: String): Int {
@@ -1302,10 +1324,10 @@ void main() {
             for (c in 0 until 4) {
                 var n = 0
                 var y = 0
-                while (y < h) {
+                while (y < fh) {
                     var x = 0
-                    while (x < w) {
-                        domScratch[n++] = vectors[(y * w + x) * 4 + c]
+                    while (x < fw) {
+                        domScratch[n++] = vectors[(y * fw + x) * 4 + c]
                         x += domStep
                     }
                     y += domStep
@@ -1336,32 +1358,36 @@ void main() {
             GL.glActiveTexture(GL.GL_TEXTURE1)
             GL.glBindTexture(GL.GL_TEXTURE_2D, vectorTex)
             vectorBuf.clear()
-            vectorBuf.put(vectors, 0, w * h * 4)
+            vectorBuf.put(vectors, 0, fw * fh * 4)
             vectorBuf.position(0)
-            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, GL.GL_RGBA, GL.GL_FLOAT, vectorBuf)
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, fw, fh, GL.GL_RGBA, GL.GL_FLOAT, vectorBuf)
 
-            updateDominantMotion(vectors)
+            // Smooth look reads neither the tile maxima nor the dominant motion (see the shader),
+            // so those passes are skipped there.
+            if (!smoothLook) {
+                updateDominantMotion(vectors)
 
-            // Tile-max reduction: vectors -> (tilesX x h) -> (tilesX x tilesY).
-            // Unit 2 (the final tile texture) is unbound meanwhile so no pass reads what it writes.
-            GL.glActiveTexture(GL.GL_TEXTURE2)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-            GL.glUseProgram(tileProgram)
-            GL.glUniform1i(locTileEdge, tile)
+                // Tile-max reduction: vectors -> (tilesX x fh) -> (tilesX x tilesY).
+                // Unit 2 (the final tile texture) is unbound meanwhile so no pass reads what it writes.
+                GL.glActiveTexture(GL.GL_TEXTURE2)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+                GL.glUseProgram(tileProgram)
+                GL.glUniform1i(locTileEdge, tile)
 
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboX)
-            GL.glViewport(0, 0, tilesX, h)
-            GL.glUniform1i(locTileSrc, 1)
-            GL.glUniform2i(locTileAxis, 1, 0)
-            quad.draw()
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboX)
+                GL.glViewport(0, 0, tilesX, fh)
+                GL.glUniform1i(locTileSrc, 1)
+                GL.glUniform2i(locTileAxis, 1, 0)
+                quad.draw()
 
-            GL.glActiveTexture(GL.GL_TEXTURE3)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexX)
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboXY)
-            GL.glViewport(0, 0, tilesX, tilesY)
-            GL.glUniform1i(locTileSrc, 3)
-            GL.glUniform2i(locTileAxis, 0, 1)
-            quad.draw()
+                GL.glActiveTexture(GL.GL_TEXTURE3)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexX)
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboXY)
+                GL.glViewport(0, 0, tilesX, tilesY)
+                GL.glUniform1i(locTileSrc, 3)
+                GL.glUniform2i(locTileAxis, 0, 1)
+                quad.draw()
+            }
 
             GL.glActiveTexture(GL.GL_TEXTURE2)
             GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexXY)

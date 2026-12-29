@@ -24,6 +24,20 @@ object NativeFlow {
         fastMotion: Boolean
     )
 
+    /**
+     * Size of the vector grid computeBidirectionalVectors writes for a frame of this size with the
+     * current settings, packed as (width shl 16) or height. Vectors are in pixels of that grid; the
+     * GPU scales them to the frame. Query it AFTER configure / setSmoothVectors / setEngineDownscale.
+     */
+    external fun flowSize(width: Int, height: Int): Int
+
+    /**
+     * Size the flow engine works at: 0 = automatic (frames of about 512 px on the long side, only
+     * with Smooth look and not for Fine detail / Overlay tracking), 1 = full size, 2..4 = that many
+     * times smaller.
+     */
+    external fun setEngineDownscale(factor: Int)
+
     /** Average time per stage of the flow engine since the last call, e.g. "DIS=640 movers=210 ... | total=1100 ms". */
     external fun timingReport(): String
 

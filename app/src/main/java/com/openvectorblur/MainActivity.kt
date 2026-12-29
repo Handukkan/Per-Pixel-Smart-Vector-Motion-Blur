@@ -109,6 +109,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fineSwitch: MaterialSwitch
     private lateinit var fastSwitch: MaterialSwitch
     private lateinit var smoothSwitch: MaterialSwitch
+    private lateinit var fastEngineSwitch: MaterialSwitch
 
     // Bottom bar
     private lateinit var actionRow: View
@@ -568,6 +569,7 @@ class MainActivity : AppCompatActivity() {
         fineSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fineDetail }
         fastSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fastMotion }
         smoothSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.smoothLook }
+        fastEngineSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fastEngine }
 
         body.addView(
             optionRow(
@@ -608,6 +610,17 @@ class MainActivity : AppCompatActivity() {
             ),
             columnParams(0)
         )
+        body.addView(divider(), dividerParams())
+        body.addView(
+            optionRow(
+                "Fast engine",
+                "Analyses the motion on smaller frames, several times faster with the same look (needs Smooth look). " +
+                    "Turn off if tiny, very fast objects lose their blur. Fine detail and Overlay " +
+                    "tracking always use full size.",
+                fastEngineSwitch
+            ),
+            columnParams(0)
+        )
 
         overlaySwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.overlayTracking = checked
@@ -623,6 +636,10 @@ class MainActivity : AppCompatActivity() {
         }
         smoothSwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.smoothLook = checked
+            schedulePreview(immediate = true)
+        }
+        fastEngineSwitch.setOnCheckedChangeListener { _, checked ->
+            VideoBlurProcessor.fastEngine = checked
             schedulePreview(immediate = true)
         }
         return card
@@ -927,6 +944,7 @@ class MainActivity : AppCompatActivity() {
         fineSwitch.isEnabled = free
         fastSwitch.isEnabled = free
         smoothSwitch.isEnabled = free
+        fastEngineSwitch.isEnabled = free
 
         selectButton.text = if (hasVideo) "Change" else "Select"
         selectButton.isEnabled = free
@@ -1041,6 +1059,7 @@ class MainActivity : AppCompatActivity() {
         VideoBlurProcessor.fineDetail = fineSwitch.isChecked
         VideoBlurProcessor.fastMotion = fastSwitch.isChecked
         VideoBlurProcessor.smoothLook = smoothSwitch.isChecked
+        VideoBlurProcessor.fastEngine = fastEngineSwitch.isChecked
     }
 
     private fun schedulePreview(immediate: Boolean = false) {
