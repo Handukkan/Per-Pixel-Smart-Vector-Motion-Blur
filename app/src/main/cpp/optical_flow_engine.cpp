@@ -232,6 +232,13 @@ static constexpr int   kOverlayMargin     = 19;
 // side) for the shader's plain line-average blur, so object outlines melt instead of tearing.
 static constexpr float kSmoothLookSigmaFrac = 0.005f;
 static bool gSmoothLook = false;   // guarded by flowMutex
+// Engine size. The whole engine (flow, filtering, recovery, fills) can run on frames a few times
+// smaller than the video; the vectors are scaled back up at the end. Smooth look averages and
+// blurs the field at about this resolution anyway, so full size only adds cost.
+//   0 = automatic (long side about kEngineTargetLong), 1 = off (full size), 2..4 = forced.
+static constexpr int kEngineTargetLong = 512;
+static int  gEngineDownMode = 1;   // guarded by flowMutex
+static int  gLastEngineDown = 1;   // factor of the previous call: the flow cache depends on it
 
 // ---------------------------------------------------------------------------
 // Stage timer (cheap: one clock read per stage). NativeFlow.timingReport() returns the average
@@ -2438,6 +2445,43 @@ Java_com_openvectorblur_NativeFlow_rgbaToGray(JNIEnv* env, jobject, jobject rgba
     env->ReleasePrimitiveArrayCritical(gray, dst, 0);
 }
 
+// Size the engine works at for a video of fullW x fullH, and the size of the vectors it returns
+// (the same). Automatic scaling needs Smooth look (the field is low-passed anyway) and is not
+// used for Fine detail / Overlay tracking, which need pixel-accurate flow and edges.
+// Caller holds flowMutex.
+static void engineDimsFor(int fullW, int fullH, int& down, int& w, int& h) {
+    down = gEngineDownMode;
+    if (down == 0) {
+        const int longSide = std::max(fullW, fullH);
+        down = (gSmoothLook && !gFine && !gOverlay)
+                   ? std::clamp((longSide + kEngineTargetLong / 2) / kEngineTargetLong, 1, 4)
+                   : 1;
+    }
+    down = std::max(1, down);
+    w = fullW;
+    h = fullH;
+    if (down > 1) {
+        w = std::min(fullW, std::max(32, fullW / down));
+        h = std::min(fullH, std::max(32, fullH / down));
+    }
+}
+
+// Packed (width << 16) | height of the vectors computeBidirectionalVectors writes for a frame
+// of this size with the current settings. Vectors are in pixels of THAT size.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_openvectorblur_NativeFlow_flowSize(JNIEnv*, jobject, jint width, jint height) {
+    std::lock_guard<std::mutex> lock(flowMutex);
+    int down, w, h;
+    engineDimsFor(width, height, down, w, h);
+    return (static_cast<jint>(w) << 16) | static_cast<jint>(h);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_openvectorblur_NativeFlow_setEngineDownscale(JNIEnv*, jobject, jint factor) {
+    std::lock_guard<std::mutex> lock(flowMutex);
+    gEngineDownMode = std::clamp(static_cast<int>(factor), 0, 4);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_setSmoothVectors(JNIEnv*, jobject, jboolean on) {
     std::lock_guard<std::mutex> lock(flowMutex);
@@ -2448,21 +2492,21 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         JNIEnv* env, jobject,
         jbyteArray prevArr, jbyteArray currArr, jbyteArray nextArr,
-        jint width, jint height, jfloat sensitivity, jfloatArray outArr) {
+        jint fullWidth, jint fullHeight, jfloat sensitivity, jfloatArray outArr) {
 
-    if (width <= 0 || height <= 0) {
+    if (fullWidth <= 0 || fullHeight <= 0) {
         throwJava(env, "java/lang/IllegalArgumentException", "bad size");
         return;
     }
 
     // 64-bit math so large frames can't overflow the size checks.
-    const int64_t px = static_cast<int64_t>(width) * height;
-    if (px * 4 > INT32_MAX) {
+    const int64_t fullPx = static_cast<int64_t>(fullWidth) * fullHeight;
+    if (fullPx * 4 > INT32_MAX) {
         throwJava(env, "java/lang/IllegalArgumentException", "frame too large");
         return;
     }
-    if (env->GetArrayLength(prevArr) < px || env->GetArrayLength(currArr) < px ||
-        env->GetArrayLength(nextArr) < px || env->GetArrayLength(outArr) < px * 4) {
+    if (env->GetArrayLength(prevArr) < fullPx || env->GetArrayLength(currArr) < fullPx ||
+        env->GetArrayLength(nextArr) < fullPx) {
         throwJava(env, "java/lang/IllegalArgumentException", "array too small");
         return;
     }
@@ -2479,16 +2523,35 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         }
 
         stageBegin();
-        Mat prevGray(height, width, CV_8UC1);
-        Mat currGray(height, width, CV_8UC1);
-        Mat nextGray(height, width, CV_8UC1);
-        env->GetByteArrayRegion(prevArr, 0, static_cast<jsize>(px), reinterpret_cast<jbyte*>(prevGray.data));
-        env->GetByteArrayRegion(currArr, 0, static_cast<jsize>(px), reinterpret_cast<jbyte*>(currGray.data));
-        env->GetByteArrayRegion(nextArr, 0, static_cast<jsize>(px), reinterpret_cast<jbyte*>(nextGray.data));
+        Mat prevFull(fullHeight, fullWidth, CV_8UC1);
+        Mat currFull(fullHeight, fullWidth, CV_8UC1);
+        Mat nextFull(fullHeight, fullWidth, CV_8UC1);
+        env->GetByteArrayRegion(prevArr, 0, static_cast<jsize>(fullPx), reinterpret_cast<jbyte*>(prevFull.data));
+        env->GetByteArrayRegion(currArr, 0, static_cast<jsize>(fullPx), reinterpret_cast<jbyte*>(currFull.data));
+        env->GetByteArrayRegion(nextArr, 0, static_cast<jsize>(fullPx), reinterpret_cast<jbyte*>(nextFull.data));
         if (env->ExceptionCheck()) return;   // JNI already queued the exception
 
+        // Engine size: everything below (flow, filtering, recovery, fills) runs on frames
+        // `down` times smaller than the video; the vectors are scaled back up at the end.
+        int down, width, height;
+        engineDimsFor(fullWidth, fullHeight, down, width, height);
+        if (down != gLastEngineDown) { cache.valid = false; gLastEngineDown = down; }   // cached flows have another size
+        Mat prevGray, currGray, nextGray;
+        if (down > 1) {
+            cv::resize(prevFull, prevGray, cv::Size(width, height), 0, 0, cv::INTER_AREA);
+            cv::resize(currFull, currGray, cv::Size(width, height), 0, 0, cv::INTER_AREA);
+            cv::resize(nextFull, nextGray, cv::Size(width, height), 0, 0, cv::INTER_AREA);
+        } else {
+            prevGray = prevFull; currGray = currFull; nextGray = nextFull;
+        }
+        const int64_t px = static_cast<int64_t>(width) * height;
+        if (env->GetArrayLength(outArr) < px * 4) {
+            throwJava(env, "java/lang/IllegalArgumentException", "output array too small for the engine size");
+            return;
+        }
+
         // --- Optical flow at reduced resolution -------------------------------
-        const float fs = flowScaleNow();
+        const float fs = std::min(1.0f, flowScaleNow() * static_cast<float>(down));   // same absolute DIS size
         const bool scaled = fs < 0.999f;
         const int sw = scaled ? std::min(width,  std::max(32, cvRound(static_cast<double>(width)  * fs))) : width;
         const int sh = scaled ? std::min(height, std::max(32, cvRound(static_cast<double>(height) * fs))) : height;
@@ -2755,6 +2818,8 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
         const int fromTo[] = { 0, 0, 1, 1, 2, 2, 3, 3 };
         cv::mixChannels(src, 2, &merged, 1, fromTo, 4);
 
+        // The vectors stay at engine size, in engine pixels: the GPU scales them to the frame
+        // (flowScale in rsmb_vector_blur.frag), which is far less data to move around.
         CV_Assert(merged.isContinuous() &&
                   static_cast<int64_t>(merged.total()) * merged.channels() == px * 4);
 
