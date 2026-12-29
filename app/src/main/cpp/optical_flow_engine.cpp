@@ -2036,16 +2036,22 @@ static void removeOutlierPatches(Mat& flow, const Mat& measured) {
         for (int i = 0; i < 4; ++i) cv::medianBlur(small, small, 5);
         cv::resize(small, med[c], flow.size(), 0, 0, cv::INTER_LINEAR);
     }
-    for (int y = 0; y < flow.rows; ++y) {
-        cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
-        for (int x = 0; x < flow.cols; ++x) {
-            if (measured.at<uchar>(y, x)) continue;   // verified vectors (small fast objects) stay
-            const cv::Vec2f m(med[0].at<float>(y, x), med[1].at<float>(y, x));
-            const float tol = std::max(3.0f, 0.25f * std::sqrt(m.dot(m)));
-            const cv::Vec2f d = f[x] - m;
-            if (d.dot(d) > tol * tol) f[x] = m;
+    // Pixels are independent, so rows run in parallel (row pointers instead of .at<> per pixel).
+    cv::parallel_for_(cv::Range(0, flow.rows), [&](const cv::Range& rows) {
+        for (int y = rows.start; y < rows.end; ++y) {
+            cv::Vec2f* f = flow.ptr<cv::Vec2f>(y);
+            const uchar* mr = measured.ptr<uchar>(y);
+            const float* m0 = med[0].ptr<float>(y);
+            const float* m1 = med[1].ptr<float>(y);
+            for (int x = 0; x < flow.cols; ++x) {
+                if (mr[x]) continue;                  // verified vectors (small fast objects) stay
+                const cv::Vec2f m(m0[x], m1[x]);
+                const float tol = std::max(3.0f, 0.25f * std::sqrt(m.dot(m)));
+                const cv::Vec2f d = f[x] - m;
+                if (d.dot(d) > tol * tol) f[x] = m;
+            }
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
