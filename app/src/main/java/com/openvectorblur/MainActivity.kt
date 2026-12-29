@@ -585,7 +585,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             optionRow(
                 "Fine detail",
-                "Catches small, fast, faint detail like gravel or grass. Slower to preview and export.",
+                "Catches small, fast, faint detail like gravel or grass. Slower, and turns off Fast engine.",
                 fineSwitch
             ),
             columnParams(0)
@@ -612,7 +612,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             optionRow(
                 "Fast engine",
-                "Several times faster, same look. Turn off if tiny, fast objects lose blur. Fine detail and Overlay tracking stay full size.",
+                "Several times faster, same look. Turn off if tiny, fast objects lose blur. Turns off Fine detail. Overlay tracking stays full size.",
                 fastEngineSwitch
             ),
             columnParams(0)
@@ -631,6 +631,11 @@ class MainActivity : AppCompatActivity() {
             VideoBlurProcessor.smoothLook = true
         }
         fastEngineNote.visibility = if (smoothSwitch.isChecked) View.GONE else View.VISIBLE
+        // Fine detail needs full-size frames, so it wins if both were somehow left on.
+        if (fineSwitch.isChecked && fastEngineSwitch.isChecked) {
+            fastEngineSwitch.isChecked = false
+            VideoBlurProcessor.fastEngine = false
+        }
 
         overlaySwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.overlayTracking = checked
@@ -638,6 +643,7 @@ class MainActivity : AppCompatActivity() {
         }
         fineSwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.fineDetail = checked
+            if (checked) fastEngineSwitch.isChecked = false
             schedulePreview(immediate = true)
         }
         fastSwitch.setOnCheckedChangeListener { _, checked ->
@@ -652,7 +658,10 @@ class MainActivity : AppCompatActivity() {
         }
         fastEngineSwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.fastEngine = checked
-            if (checked) smoothSwitch.isChecked = true
+            if (checked) {
+                smoothSwitch.isChecked = true
+                fineSwitch.isChecked = false
+            }
             schedulePreview(immediate = true)
         }
         return card
