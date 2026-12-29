@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Typeface
+import android.graphics.drawable.RippleDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -37,8 +38,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.chip.Chip
-import com.google.android.material.chip.ChipGroup
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.CircularProgressIndicator
 import com.google.android.material.progressindicator.LinearProgressIndicator
@@ -85,6 +85,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var root: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var contentColumn: LinearLayout
+    private lateinit var previewHost: LinearLayout
+    private lateinit var previewFrame: FrameLayout
+    private lateinit var fastEngineNote: TextView
     private lateinit var bottomBar: LinearLayout
 
     // Preview
@@ -98,7 +101,7 @@ class MainActivity : AppCompatActivity() {
     // Controls
     private lateinit var timelineSlider: Slider
     private lateinit var timelineLabel: TextView
-    private lateinit var presetGroup: ChipGroup
+    private lateinit var presetGroup: MaterialButtonToggleGroup
     private lateinit var blurSlider: Slider
     private lateinit var blurPill: TextView
     private lateinit var sensitivitySlider: Slider
@@ -163,6 +166,11 @@ class MainActivity : AppCompatActivity() {
         // Dark palette defined in res/values/themes.xml (the manifest theme stays as it was).
         setTheme(R.style.Theme_OpenVectorBlur)
         super.onCreate(savedInstanceState)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = Palette.bg
+            window.navigationBarColor = Palette.card
+        }
         buildUi()
         updateLabels()
         renderState()
@@ -211,10 +219,14 @@ class MainActivity : AppCompatActivity() {
         val screenCard = buildScreenCard()
         diagnosticsCard = buildDiagnosticsCard()
 
-        contentColumn.addView(header, columnParams(0))
-        contentColumn.addView(previewCard, columnParams(12))
+        // The header never scrolls. renderState() pins previewHost below it once a video is loaded.
+        header.setPadding(dp(20), dp(8), dp(12), dp(8))
+        root.addView(header, 0, LinearLayout.LayoutParams(MATCH, WRAP))
+        previewHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        previewHost.addView(previewCard, columnParams(0))
+        previewHost.addView(timelineCard, columnParams(8))
+        contentColumn.addView(previewHost, columnParams(0))
         contentColumn.addView(resultCard, columnParams(12))
-        contentColumn.addView(timelineCard, columnParams(12))
         contentColumn.addView(lookCard, columnParams(12))
         contentColumn.addView(engineCard, columnParams(12))
         contentColumn.addView(screenCard, columnParams(12))
@@ -239,14 +251,11 @@ class MainActivity : AppCompatActivity() {
         val name = "OpenVectorBlur"
         val title = TextView(this).apply {
             text = name
-            textSize = 22f
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(Palette.text)
+            type(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge, Palette.text)
         }
         val subtitle = TextView(this).apply {
             text = "Per-pixel vector motion blur"
-            textSize = 13f
-            setTextColor(Palette.textDim)
+            type(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, Palette.textDim)
         }
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -255,18 +264,10 @@ class MainActivity : AppCompatActivity() {
         }
         row.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
 
-        val credits = ImageView(this).apply {
-            setImageResource(R.drawable.ic_info)
-            setColorFilter(Palette.text)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(11), dp(11), dp(11), dp(11))
-            background = roundedBackground(Palette.card, 22f)
-            contentDescription = "Credits"
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { startActivity(Intent(this@MainActivity, CreditsActivity::class.java)) }
+        val credits = iconAction(R.drawable.ic_info, "Credits") {
+            startActivity(Intent(this, CreditsActivity::class.java))
         }
-        row.addView(credits, LinearLayout.LayoutParams(dp(44), dp(44)))
+        row.addView(credits, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         return row
     }
@@ -275,6 +276,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildPreviewCard(): View {
         val card = sectionCard()
         val frame = FrameLayout(this).apply {
+            previewFrame = this
             minimumHeight = dp(240)
             setBackgroundColor(Palette.well)
         }
@@ -314,13 +316,11 @@ class MainActivity : AppCompatActivity() {
             addView(badgeCircle, LinearLayout.LayoutParams(dp(60), dp(60)))
             addView(TextView(context).apply {
                 text = "Select a video"
-                textSize = 17f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Palette.text)
+                type(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium, Palette.text)
             }, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(14) })
             addView(TextView(context).apply {
                 text = "Pick a clip to preview the motion blur"
-                textSize = 13f
+                type(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, Palette.textDim)
                 gravity = Gravity.CENTER
                 setTextColor(Palette.textDim)
             }, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(4) })
@@ -335,7 +335,7 @@ class MainActivity : AppCompatActivity() {
             setMargins(dp(12), dp(12), 0, 0)
         })
         timecodePill = pill("0:00.000", Palette.text).apply {
-            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
             visibility = View.GONE
         }
         frame.addView(timecodePill, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.START).apply {
@@ -387,10 +387,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun pill(label: String, color: Int) = TextView(this).apply {
         text = label
-        textSize = 11f
-        typeface = Typeface.DEFAULT_BOLD
-        letterSpacing = 0f
-        setTextColor(color)
+        type(com.google.android.material.R.style.TextAppearance_Material3_LabelMedium, color)
         setPadding(dp(10), dp(5), dp(10), dp(5))
         background = roundedBackground(withAlpha(Palette.bg, 0xCC), 12f)
     }
@@ -425,8 +422,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             addView(TextView(context).apply {
                 text = "Export complete"
-                textSize = 17f
-                typeface = Typeface.DEFAULT_BOLD
+                type(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium, Palette.text)
                 setTextColor(Palette.text)
             })
             addView(resultName)
@@ -457,9 +453,8 @@ class MainActivity : AppCompatActivity() {
         val body = cardBody(card)
 
         timelineLabel = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextColor(Palette.textDim)
+            type(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge, Palette.textDim)
+            fontFeatureSettings = "tnum"
         }
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -487,33 +482,40 @@ class MainActivity : AppCompatActivity() {
     private fun buildLookCard(): View {
         val card = sectionCard()
         val body = cardBody(card)
-        body.addView(sectionLabel("LOOK"))
+        body.addView(sectionLabel("Look"))
 
         // Presets
-        presetGroup = ChipGroup(this).apply {
+        presetGroup = MaterialButtonToggleGroup(this).apply {
             isSingleSelection = true
             isSelectionRequired = false
-            chipSpacingHorizontal = dp(8)
         }
         val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
         for (preset in presets) {
-            val chip = Chip(this).apply {
+            val segment = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
                 id = View.generateViewId()
                 text = preset.name
+                isAllCaps = false
                 isCheckable = true
-                isCheckedIconVisible = false
-                chipBackgroundColor = ColorStateList(states, intArrayOf(Palette.stroke, Palette.cardHi))
-                chipStrokeColor = ColorStateList(states, intArrayOf(Palette.accent, Palette.stroke))
-                chipStrokeWidth = dpf(1f)
-                setTextColor(ColorStateList(states, intArrayOf(Palette.text, Palette.textDim)))
+                maxLines = 1
+                minWidth = 0
+                setPadding(dp(8), 0, dp(8), 0)
+                cornerRadius = dp(24)
+                iconSize = dp(18)
+                iconPadding = dp(6)
+                iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+                iconTint = ColorStateList.valueOf(Palette.text)
+                setTextColor(Palette.text)
+                backgroundTintList = ColorStateList(states, intArrayOf(Palette.selected, android.graphics.Color.TRANSPARENT))
+                strokeColor = ColorStateList.valueOf(Palette.outline)
+                strokeWidth = dp(1)
             }
-            chipPresets[chip.id] = preset
-            presetGroup.addView(chip)
+            chipPresets[segment.id] = preset
+            presetGroup.addView(segment, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
-        presetGroup.setOnCheckedStateChangeListener { _, checkedIds ->
-            if (applyingPreset) return@setOnCheckedStateChangeListener
-            val preset = checkedIds.firstOrNull()?.let { chipPresets[it] }
-            if (preset != null) applyPreset(preset)
+        presetGroup.addOnButtonCheckedListener { group, id, checked ->
+            // The checkmark follows the selection, including programmatic changes.
+            group.findViewById<MaterialButton>(id).setIconResource(if (checked) R.drawable.ic_check else 0)
+            if (checked && !applyingPreset) chipPresets[id]?.let { applyPreset(it) }
         }
         body.addView(presetGroup, columnParams(12))
 
@@ -565,17 +567,16 @@ class MainActivity : AppCompatActivity() {
         val body = cardBody(card)
         body.addView(sectionLabel("Motion engine"))
 
-        overlaySwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.overlayTracking }
-        fineSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fineDetail }
-        fastSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fastMotion }
-        smoothSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.smoothLook }
-        fastEngineSwitch = MaterialSwitch(this).apply { isChecked = VideoBlurProcessor.fastEngine }
+        overlaySwitch = MaterialSwitch(this).apply { m3Style(); isChecked = VideoBlurProcessor.overlayTracking }
+        fineSwitch = MaterialSwitch(this).apply { m3Style(); isChecked = VideoBlurProcessor.fineDetail }
+        fastSwitch = MaterialSwitch(this).apply { m3Style(); isChecked = VideoBlurProcessor.fastMotion }
+        smoothSwitch = MaterialSwitch(this).apply { m3Style(); isChecked = VideoBlurProcessor.smoothLook }
+        fastEngineSwitch = MaterialSwitch(this).apply { m3Style(); isChecked = VideoBlurProcessor.fastEngine }
 
         body.addView(
             optionRow(
                 "Overlay tracking",
-                "Keeps blurring moving things around and behind static banners, text and " +
-                    "translucent GUI. Opaque overlays stay sharp; translucent ones get partial blur.",
+                "Blurs around static text and banners. Opaque overlays stay sharp, translucent ones blur partly.",
                 overlaySwitch
             ),
             columnParams(14)
@@ -584,8 +585,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             optionRow(
                 "Fine detail",
-                "Blurs small, fast, low-contrast detail such as asphalt, grass or gravel " +
-                    "(for example in racing footage). Slower preview and export.",
+                "Catches small, fast, faint detail like gravel or grass. Slower to preview and export.",
                 fineSwitch
             ),
             columnParams(0)
@@ -594,8 +594,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             optionRow(
                 "Fast motion",
-                "Blurs very fast motion such as the ground rushing past when moving forward or " +
-                    "zooming (radial blur) and hard pans, which would otherwise stay sharp.",
+                "Blurs hard pans, zooms and rushing ground that would otherwise stay sharp.",
                 fastSwitch
             ),
             columnParams(0)
@@ -604,8 +603,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             optionRow(
                 "Smooth look",
-                "Softer, even blur with melted edges (NSMB style). Turn off for the layered " +
-                    "look where fast objects smear over a still background.",
+                "Even blur with melted edges (NSMB style). Off gives a layered smear over still backgrounds.",
                 smoothSwitch
             ),
             columnParams(0)
@@ -614,13 +612,25 @@ class MainActivity : AppCompatActivity() {
         body.addView(
             optionRow(
                 "Fast engine",
-                "Analyses the motion on smaller frames, several times faster with the same look (needs Smooth look). " +
-                    "Turn off if tiny, very fast objects lose their blur. Fine detail and Overlay " +
-                    "tracking always use full size.",
+                "Several times faster, same look. Turn off if tiny, fast objects lose blur. Fine detail and Overlay tracking stay full size.",
                 fastEngineSwitch
             ),
             columnParams(0)
         )
+
+        // Inline note on the dependency, shown while Smooth look is off.
+        fastEngineNote = TextView(this).apply {
+            text = "Requires Smooth look"
+            type(com.google.android.material.R.style.TextAppearance_Material3_LabelMedium, Palette.text)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = roundedBackground(Palette.cardHi, 8f, Palette.stroke, 1)
+        }
+        body.addView(fastEngineNote, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(8) })
+        if (fastEngineSwitch.isChecked && !smoothSwitch.isChecked) {
+            smoothSwitch.isChecked = true
+            VideoBlurProcessor.smoothLook = true
+        }
+        fastEngineNote.visibility = if (smoothSwitch.isChecked) View.GONE else View.VISIBLE
 
         overlaySwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.overlayTracking = checked
@@ -636,10 +646,13 @@ class MainActivity : AppCompatActivity() {
         }
         smoothSwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.smoothLook = checked
+            fastEngineNote.visibility = if (checked) View.GONE else View.VISIBLE
+            if (!checked) fastEngineSwitch.isChecked = false
             schedulePreview(immediate = true)
         }
         fastEngineSwitch.setOnCheckedChangeListener { _, checked ->
             VideoBlurProcessor.fastEngine = checked
+            if (checked) smoothSwitch.isChecked = true
             schedulePreview(immediate = true)
         }
         return card
@@ -648,7 +661,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildScreenCard(): View {
         val card = sectionCard()
         val prefs = getPreferences(MODE_PRIVATE)
-        val toggle = MaterialSwitch(this).apply { isChecked = prefs.getBoolean("keep_screen_on", false) }
+        val toggle = MaterialSwitch(this).apply { m3Style(); isChecked = prefs.getBoolean("keep_screen_on", false) }
         root.keepScreenOn = toggle.isChecked
         toggle.setOnCheckedChangeListener { _, checked ->
             root.keepScreenOn = checked
@@ -668,21 +681,8 @@ class MainActivity : AppCompatActivity() {
         val card = sectionCard()
         val body = cardBody(card)
 
-        val copy = ImageView(this).apply {
-            setImageResource(R.drawable.ic_copy)
-            setColorFilter(Palette.textDim)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            contentDescription = "Copy log"
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { copyLog() }
-        }
-        logChevron = ImageView(this).apply {
-            setImageResource(R.drawable.ic_chevron_down)
-            setColorFilter(Palette.textDim)
-            contentDescription = "Expand diagnostics"
-        }
+        val copy = iconAction(R.drawable.ic_copy, "Copy log") { copyLog() }
+        logChevron = iconAction(R.drawable.ic_chevron_down, "Expand diagnostics") { setLogExpanded(!logExpanded) }
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -690,8 +690,8 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener { setLogExpanded(!logExpanded) }
             addView(sectionLabel("Diagnostics"), LinearLayout.LayoutParams(0, WRAP, 1f))
-            addView(copy, LinearLayout.LayoutParams(dp(40), dp(40)))
-            addView(logChevron, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginStart = dp(4) })
+            addView(copy, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(logChevron, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         }
         body.addView(head)
 
@@ -741,10 +741,8 @@ class MainActivity : AppCompatActivity() {
 
         // Exporting: percentage, status line, cancel and a progress bar
         percentText = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 26f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Palette.text)
+            type(com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall, Palette.text)
+            fontFeatureSettings = "tnum"
             text = "0%"
         }
         statusText = TextView(this).apply {
@@ -804,17 +802,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun sectionLabel(label: String) = TextView(this).apply {
         text = label
-        textSize = 14f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(Palette.text)
+        type(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall, Palette.accent)
     }
 
     private fun valuePill() = TextView(this).apply {
-        typeface = Typeface.MONOSPACE
-        textSize = 13f
-        setTextColor(Palette.text)
+        type(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge, Palette.text)
+        fontFeatureSettings = "tnum"
         setPadding(dp(10), dp(4), dp(10), dp(4))
         background = roundedBackground(Palette.cardHi, 8f)
+    }
+
+    private fun iconAction(@DrawableRes icon: Int, label: String, onClick: () -> Unit) = ImageView(this).apply {
+        setImageResource(icon)
+        setColorFilter(Palette.textDim)
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        background = RippleDrawable(
+            ColorStateList.valueOf(withAlpha(Palette.text, 0x28)), null,
+            roundedBackground(Palette.text, 24f)
+        )
+        contentDescription = label
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
     }
 
     private fun styleSlider(slider: Slider) {
@@ -835,16 +845,13 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(TextView(context).apply {
                     text = title
-                    textSize = 15f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Palette.text)
+                    type(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium, Palette.text)
                 }, LinearLayout.LayoutParams(0, WRAP, 1f))
                 addView(pill)
             })
             addView(TextView(context).apply {
                 text = description
-                textSize = 12f
-                setTextColor(Palette.textDim)
+                body()
             }, columnParams(2))
             addView(slider, columnParams(2))
         }
@@ -860,17 +867,14 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 addView(TextView(context).apply {
                     text = title
-                    textSize = 15f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Palette.text)
+                    type(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium, Palette.text)
                 })
                 addView(TextView(context).apply {
                     text = hint
-                    textSize = 12f
-                    setTextColor(Palette.textDim)
+                    body()
                 }, columnParams(2))
             }
-            addView(texts, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(12) })
+            addView(texts, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(24) })
             addView(toggle, LinearLayout.LayoutParams(WRAP, WRAP))
         }
 
@@ -889,7 +893,7 @@ class MainActivity : AppCompatActivity() {
             iconTint = ColorStateList.valueOf(tint)
             iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
             iconPadding = dp(8)
-            cornerRadius = dp(18)
+            cornerRadius = dp(28)
             insetTop = 0
             insetBottom = 0
             minHeight = dp(56)
@@ -946,11 +950,35 @@ class MainActivity : AppCompatActivity() {
         smoothSwitch.isEnabled = free
         fastEngineSwitch.isEnabled = free
 
+        presetGroup.alpha = if (free) 1f else 0.38f
+        listOf(overlaySwitch, fineSwitch, fastSwitch, smoothSwitch, fastEngineSwitch)
+            .forEach { it.alpha = if (free) 1f else 0.38f }
+        placePreview(hasVideo)
+
         selectButton.text = if (hasVideo) "Change" else "Select"
         selectButton.isEnabled = free
         exportButton.isEnabled = hasVideo && free
         actionRow.visibility = if (free) View.VISIBLE else View.GONE
         exportPanel.visibility = if (free) View.GONE else View.VISIBLE
+    }
+
+    /**
+     * Pins the preview and timeline under the top bar once a video is loaded. Short screens
+     * (landscape, split screen) keep them scrolling so the settings stay reachable.
+     */
+    private fun placePreview(hasVideo: Boolean) {
+        val screenDp = resources.configuration.screenHeightDp
+        if (!hasVideo || screenDp < 600 || previewHost.parent === root) return
+        contentColumn.removeView(previewHost)
+        previewHost.setPadding(dp(16), 0, dp(16), dp(8))
+        root.addView(previewHost, 1, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        // A fixed height keeps the settings from jumping when frames arrive.
+        val height = dp((screenDp * 0.32f).roundToInt().coerceIn(190, 360))
+        previewFrame.minimumHeight = height
+        previewFrame.layoutParams = previewFrame.layoutParams.apply { this.height = height }
+        previewImage.maxHeight = height
+        previewImage.layoutParams = FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER)
     }
 
     private fun snack(message: String) {
@@ -974,6 +1002,7 @@ class MainActivity : AppCompatActivity() {
         logExpanded = expanded
         TransitionManager.beginDelayedTransition(diagnosticsCard as ViewGroup, AutoTransition())
         logBody.visibility = if (expanded) View.VISIBLE else View.GONE
+        logChevron.contentDescription = if (expanded) "Collapse diagnostics" else "Expand diagnostics"
         logChevron.animate().rotation(if (expanded) 180f else 0f).setDuration(200L).start()
     }
 
@@ -1000,7 +1029,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearPresetSelection() {
         applyingPreset = true
-        presetGroup.clearCheck()
+        presetGroup.clearChecked()
         applyingPreset = false
     }
 
