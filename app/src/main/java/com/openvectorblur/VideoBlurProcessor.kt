@@ -73,10 +73,16 @@ object VideoBlurProcessor {
 
     private const val TAG = "OpenVectorBlur"
 
-    /** Live export preview throttle: emit when EITHER limit is reached, whichever comes first. */
     private const val OVERLAP_STAGES = true   // flow of frame i + 1 runs while frame i is rendered / encoded
+
+    /**
+     * Live export preview throttle: emit when EITHER limit is reached, whichever comes first.
+     * 80 ms = at most ~12 previews per second, so every frame is shown while the export runs at
+     * up to ~12 fps (the old 250 ms showed only every 2nd frame at 4 fps) and the readback cost
+     * stays bounded when it runs faster.
+     */
     private const val PREVIEW_EVERY_N_FRAMES = 5
-    private const val PREVIEW_MIN_INTERVAL_MS = 250L
+    private const val PREVIEW_MIN_INTERVAL_MS = 80L
 
     /** Longest edge (px) of the bitmaps delivered to `onFramePreview` during export. */
     private const val PREVIEW_MAX_DIM = 640
