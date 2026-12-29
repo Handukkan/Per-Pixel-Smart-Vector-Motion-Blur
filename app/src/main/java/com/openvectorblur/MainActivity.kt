@@ -70,6 +70,11 @@ private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
  */
 class MainActivity : AppCompatActivity() {
 
+    private companion object {
+        // Lives as long as the process, so a recreated screen keeps the user's switch choices.
+        var engineDefaultsApplied = false
+    }
+
     private data class Preset(val name: String, val blur: Float, val sensitivity: Float, val samples: Int)
     private data class SavedVideo(val name: String, val uri: Uri)
 
@@ -170,6 +175,14 @@ class MainActivity : AppCompatActivity() {
         run {
             window.statusBarColor = Palette.bg
             window.navigationBarColor = Palette.card
+        }
+        if (!engineDefaultsApplied) {
+            engineDefaultsApplied = true
+            VideoBlurProcessor.overlayTracking = false
+            VideoBlurProcessor.fineDetail = false
+            VideoBlurProcessor.fastMotion = true
+            VideoBlurProcessor.smoothLook = true
+            VideoBlurProcessor.fastEngine = true
         }
         buildUi()
         updateLabels()
