@@ -237,9 +237,9 @@ static bool gSmoothLook = false;   // guarded by flowMutex
 // Stage timer (cheap: one clock read per stage). NativeFlow.timingReport() returns the average
 // per frame since the last report, so the app log shows where the flow time goes.
 // ---------------------------------------------------------------------------
-enum Stage { S_RESIZE, S_DIS, S_FILTER, S_OVERLAY, S_FAST, S_CAMERA, S_MOVERS, S_FILLS, S_SMOOTH, S_OUTPUT, S_COUNT };
+enum Stage { S_RESIZE, S_DIS, S_FILTER, S_OVERLAY, S_FAST, S_CAMERA, S_MOVERS, S_FILLS, S_REFILL, S_OUTLIER, S_SMOOTH, S_OUTPUT, S_COUNT };
 static const char* const kStageName[S_COUNT] = {
-    "prep", "DIS", "filter", "overlay", "fast", "camera", "movers", "fills", "smooth", "out" };
+    "prep", "DIS", "filter", "overlay", "fast", "camera", "movers", "fills", "gfill", "outliers", "smooth", "out" };
 static double gStageMs[S_COUNT];                       // guarded by flowMutex
 static int    gStageCalls = 0;
 static std::chrono::steady_clock::time_point gStageLast;
@@ -1550,7 +1550,7 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
     cv::resize(prev, prevH, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
     const int R = std::max(8, static_cast<int>(kLmSearchFrac * static_cast<float>(std::max(W, H))) / 2);
     constexpr float kInf = 1e30f;
-    ImageSpectra specN, specP;      // built on first use (many frames never get this far)
+    ImageSpectra specN, specP;      // built once there is at least one object to search for
 
     // Lowest value of `cost` and the lowest one outside a 17x17 window around it.
     auto bestOf = [](const Mat& cost, int& bx, int& by, float& best, float& second) {
@@ -1666,17 +1666,34 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
         }
     };
 
+    // Per object: (0) cheap serial set-up, (1) the expensive search, which only reads the images
+    // and runs for all objects in parallel, (2) refine + write, serial and in the original object
+    // order (writes of one object can change what the next one sees). Same result as doing the
+    // three steps object by object.
+    struct Candidate {
+        int x0, y0, x1, y1;
+        cv::Rect roi, half;
+        Mat mask, tpl, maskH;
+        int count = 0;
+        bool ok = false;                       // search finished with both neighbours available
+        int dN[2] = { 0, 0 }, dP[2] = { 0, 0 };
+        bool foundN = false, foundP = false;
+    };
+    std::vector<Candidate> cands;
+    cands.reserve(blobs.size());
+
     for (const Blob& blob : blobs) {
-        const int x0 = std::max(0, blob.box.x - 6) & ~1;
-        const int y0 = std::max(0, blob.box.y - 6) & ~1;
-        const int x1 = std::min(W, blob.box.x + blob.box.width + 6);
-        const int y1 = std::min(H, blob.box.y + blob.box.height + 6);
-        const cv::Rect roi(x0, y0, x1 - x0, y1 - y0);
+        Candidate c;
+        c.x0 = std::max(0, blob.box.x - 6) & ~1;
+        c.y0 = std::max(0, blob.box.y - 6) & ~1;
+        c.x1 = std::min(W, blob.box.x + blob.box.width + 6);
+        c.y1 = std::min(H, blob.box.y + blob.box.height + 6);
+        c.roi = cv::Rect(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
 
         // The object: its blob, grown to include its edges and with holes filled
         // (the part that overlaps its own previous / next position is not "changed").
         Mat mask;
-        cv::compare(labels(roi), blob.label, mask, cv::CMP_EQ);
+        cv::compare(labels(c.roi), blob.label, mask, cv::CMP_EQ);
         cv::dilate(mask, mask, k5);
         {
             Mat tmp = mask.clone();
@@ -1684,32 +1701,44 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
             cv::findContours(tmp, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
             cv::drawContours(mask, contours, -1, cv::Scalar(255), cv::FILLED);
         }
-        const Mat tpl = curr(roi);
+        const Mat tpl = curr(c.roi);
 
         cv::Scalar mean, stddev;
         cv::meanStdDev(tpl, mean, stddev, mask);
         if (stddev[0] < kLmMinStd) continue;            // flat: cannot be located
 
-        const cv::Rect half(x0 / 2, y0 / 2, roi.width / 2, roi.height / 2);
-        if (half.width < 4 || half.height < 4) continue;
+        c.half = cv::Rect(c.x0 / 2, c.y0 / 2, c.roi.width / 2, c.roi.height / 2);
+        if (c.half.width < 4 || c.half.height < 4) continue;
         Mat maskH;
-        cv::resize(mask, maskH, half.size(), 0, 0, cv::INTER_NEAREST);
-        const int count = cv::countNonZero(maskH);
-        if (count < 16) continue;
+        cv::resize(mask, maskH, c.half.size(), 0, 0, cv::INTER_NEAREST);
+        c.count = cv::countNonZero(maskH);
+        if (c.count < 16) continue;
 
-        // cost[(dy + R), (dx + R)] = mean squared error of the template placed at displacement
-        // (dx, dy) (half-res px) in `otherH`, plus a tiny length penalty so the shortest of
-        // equally good positions wins (e.g. along a straight line).
+        c.mask = mask;
+        c.tpl = tpl;
+        c.maskH = maskH;
+        cands.push_back(std::move(c));
+    }
+    if (cands.empty()) return;
+
+    specN.build(nextH);                                  // shared by all objects (read-only below)
+    specP.build(prevH);
+
+    // cost[(dy + R), (dx + R)] = mean squared error of the template placed at displacement
+    // (dx, dy) (half-res px) in the other frame, plus a tiny length penalty so the shortest of
+    // equally good positions wins (e.g. along a straight line).
+    auto searchBlob = [&](Candidate& c) {
+        const cv::Rect half = c.half;
+        const int count = c.count;
         TemplateSpectra tplSpec;
         bool tplReady = false;
-        auto searchCost = [&](const Mat& otherH, ImageSpectra& spec, Mat& cost) -> bool {
+        auto searchCost = [&](const Mat& otherH, const ImageSpectra& spec, Mat& cost) -> bool {
             const int sx0 = std::max(0, half.x - R);
             const int sy0 = std::max(0, half.y - R);
             const int sx1 = std::min(otherH.cols, half.x + half.width + R);
             const int sy1 = std::min(otherH.rows, half.y + half.height + R);
             if (sx1 - sx0 < half.width || sy1 - sy0 < half.height) return false;
-            if (!spec.ready) spec.build(otherH);
-            if (!tplReady) { tplSpec.build(currH(half), maskH, spec.fft); tplReady = true; }
+            if (!tplReady) { tplSpec.build(currH(half), c.maskH, spec.fft); tplReady = true; }
             Mat res;
             maskedSsd(spec, tplSpec, res);       // over the whole image; the window is cut below
             cost = Mat(2 * R + 1, 2 * R + 1, CV_32F, cv::Scalar(kInf));
@@ -1718,12 +1747,12 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
                 const float* r = res.ptr<float>(y);
                 const int dy = y - half.y;
                 if (dy < -R || dy > R) continue;
-                float* c = cost.ptr<float>(dy + R);
+                float* cp = cost.ptr<float>(dy + R);
                 for (int x = sx0; x <= xEnd; ++x) {
                     const int dx = x - half.x;
                     if (dx < -R || dx > R) continue;
-                    c[dx + R] = std::max(r[x], 0.0f) / static_cast<float>(count) +
-                                0.05f * std::sqrt(static_cast<float>(dx * dx + dy * dy));
+                    cp[dx + R] = std::max(r[x], 0.0f) / static_cast<float>(count) +
+                                 0.05f * std::sqrt(static_cast<float>(dx * dx + dy * dy));
                 }
             }
             return true;
@@ -1732,62 +1761,85 @@ static void recoverMovers(const Mat& curr, const Mat& prev, const Mat& next,
         Mat costN, costP;
         const bool haveN = searchCost(nextH, specN, costN);
         const bool haveP = searchCost(prevH, specP, costP);
-        if (!haveN || !haveP) continue;                 // object at the frame edge: leave it to DIS
-
-        // Full-resolution displacements into next / previous (valid only if `found`).
-        int dN[2] = { 0, 0 }, dP[2] = { 0, 0 };
-        bool foundN = false, foundP = false;
+        if (!haveN || !haveP) return;                   // object at the frame edge: leave it to DIS
+        c.ok = true;
 
         // 1) Joint search: next at +d, previous at -d.
         {
-            Mat costPf, joint;
-            cv::flip(costP, costPf, -1);                // costPf(d) = costP(-d)
-            cv::add(costN, costPf, joint);
+            Mat joint(costN.size(), CV_32F);            // joint(d) = costN(d) + costP(-d)
+            const int last = 2 * R;
+            for (int y = 0; y <= last; ++y) {
+                const float* a = costN.ptr<float>(y);
+                const float* b = costP.ptr<float>(last - y);
+                float* j = joint.ptr<float>(y);
+                for (int x = 0; x <= last; ++x) j[x] = a[x] + b[last - x];
+            }
             int bx, by; float best, second;
             bestOf(joint, bx, by, best, second);
             if (best < 2.0f * kLmMaxMse && !(second < 1.5f * best + 120.0f)) {
-                dN[0] = 2 * (bx - R);  dN[1] = 2 * (by - R);
-                dP[0] = -dN[0];        dP[1] = -dN[1];
-                foundN = foundP = true;
+                c.dN[0] = 2 * (bx - R);  c.dN[1] = 2 * (by - R);
+                c.dP[0] = -c.dN[0];      c.dP[1] = -c.dN[1];
+                c.foundN = c.foundP = true;
             }
         }
         // 2) Otherwise each frame on its own (stricter: a single frame is more ambiguous).
-        if (!foundN || !foundP) {
+        if (!c.foundN || !c.foundP) {
             int bx, by; float best, second;
-            if (!foundN) {
+            if (!c.foundN) {
                 bestOf(costN, bx, by, best, second);
                 if (best < kLmMaxMse && !(second < 1.5f * best + 60.0f)) {
-                    dN[0] = 2 * (bx - R); dN[1] = 2 * (by - R); foundN = true;
+                    c.dN[0] = 2 * (bx - R); c.dN[1] = 2 * (by - R); c.foundN = true;
                 }
             }
-            if (!foundP) {
+            if (!c.foundP) {
                 bestOf(costP, bx, by, best, second);
                 if (best < kLmMaxMse && !(second < 1.5f * best + 60.0f)) {
-                    dP[0] = 2 * (bx - R); dP[1] = 2 * (by - R); foundP = true;
+                    c.dP[0] = 2 * (bx - R); c.dP[1] = 2 * (by - R); c.foundP = true;
                 }
             }
         }
+    };
 
-        // 3) Refine at full resolution around the coarse guess (wider for longer vectors:
-        //    the joint search assumed constant velocity) and write the result.
+    const int nc = static_cast<int>(cands.size());
+    cv::parallel_for_(cv::Range(0, nc), [&](const cv::Range& r) {
+        for (int i = r.start; i < r.end; ++i) searchBlob(cands[static_cast<size_t>(i)]);
+    }, static_cast<double>(nc));                         // one stripe per object
+
+    // Refine at full resolution around the coarse guess (wider for longer vectors: the joint
+    // search assumed constant velocity) and write the result.
+    for (const Candidate& c : cands) {
+        if (!c.ok) continue;
         auto refineAndAccept = [&](const Mat& other, const Mat& errOld, int gx, int gy,
                                    Mat& flow, Mat& valid) {
             const int len2 = gx * gx + gy * gy;
             const int rr = std::clamp(2 + static_cast<int>(0.10f * std::sqrt(static_cast<float>(len2))), 2, 8);
+            const int side = 2 * rr + 1;
+            std::vector<double> sads(static_cast<size_t>(side) * side, -1.0);   // -1: not testable
+            cv::parallel_for_(cv::Range(0, side), [&](const cv::Range& rows) {
+                for (int iy = rows.start; iy < rows.end; ++iy) {
+                    const int dy = gy - rr + iy;
+                    for (int ix = 0; ix < side; ++ix) {
+                        const int dx = gx - rr + ix;
+                        if (c.x0 + dx < 0 || c.y0 + dy < 0 || c.x1 + dx > W || c.y1 + dy > H) continue;
+                        sads[static_cast<size_t>(iy) * side + ix] =
+                            cv::norm(c.tpl, other(c.roi + cv::Point(dx, dy)), cv::NORM_L1, c.mask);
+                    }
+                }
+            });
             double bestSad = -1.0;
             int bx = 0, by = 0;
-            for (int dy = gy - rr; dy <= gy + rr; ++dy) {
-                for (int dx = gx - rr; dx <= gx + rr; ++dx) {
-                    if (x0 + dx < 0 || y0 + dy < 0 || x1 + dx > W || y1 + dy > H) continue;
-                    const double sad = cv::norm(tpl, other(roi + cv::Point(dx, dy)), cv::NORM_L1, mask);
-                    if (bestSad < 0.0 || sad < bestSad) { bestSad = sad; bx = dx; by = dy; }
+            for (int iy = 0; iy < side; ++iy) {          // same scan order and tie-break as before
+                for (int ix = 0; ix < side; ++ix) {
+                    const double sad = sads[static_cast<size_t>(iy) * side + ix];
+                    if (sad < 0.0) continue;
+                    if (bestSad < 0.0 || sad < bestSad) { bestSad = sad; bx = gx - rr + ix; by = gy - rr + iy; }
                 }
             }
             if (bestSad < 0.0 || bx * bx + by * by < 64) return;   // DIS is fine below 8 px
-            growAndWrite(roi, mask, other, errOld, bx, by, flow, valid);
+            growAndWrite(c.roi, c.mask, other, errOld, bx, by, flow, valid);
         };
-        if (foundN) refineAndAccept(next, errN, dN[0], dN[1], fwd,  fwdValid);
-        if (foundP) refineAndAccept(prev, errP, dP[0], dP[1], back, backValid);
+        if (c.foundN) refineAndAccept(next, errN, c.dN[0], c.dN[1], fwd,  fwdValid);
+        if (c.foundP) refineAndAccept(prev, errP, c.dP[0], c.dP[1], back, backValid);
     }
 }
 
@@ -2648,6 +2700,7 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
             if (!backCut) refillGuessed(currGray, prevGray, nextGray, backMeasured, backGuess, alphaEff, backOk);
         }
 
+        stageEnd(S_FILLS);
         // 4) Whatever is still rejected (far from any valid vector) gets the
         //    camera's motion.
         if (kUseGlobalFallback) {
@@ -2664,10 +2717,11 @@ Java_com_openvectorblur_NativeFlow_computeBidirectionalVectors(
                 fillRejectedWithGlobal(gBack, backOk, backValid);
         }
 
+        stageEnd(S_REFILL);
         removeOutlierPatches(fwdOk, fwdMeasured);
         removeOutlierPatches(backOk, backMeasured);
 
-        stageEnd(S_FILLS);
+        stageEnd(S_OUTLIER);
         Mat fwdSmoothed, backSmoothed;
         if (gSmoothLook) {
             smoothValidVectorsLowRes(fwdOk,  fwdValid,  currGray, fwdSmoothed);
