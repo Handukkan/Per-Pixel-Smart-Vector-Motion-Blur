@@ -30,8 +30,8 @@ The workflow decodes the keystore on the runner and Gradle reads it through `OVB
 3. Merge to `main`, then tag and push:
 
    ```bash
-   git tag v1.5
-   git push origin v1.5
+   git tag v1.4
+   git push origin v1.4
    ```
 
 4. The **Build OpenVectorBlur APK** workflow builds the release APK and attaches `OpenVectorBlur-v1.5-release.apk` to a GitHub Release (with generated notes). Edit the notes if you like.
