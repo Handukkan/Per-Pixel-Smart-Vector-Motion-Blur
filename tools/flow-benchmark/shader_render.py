@@ -13,17 +13,19 @@ P_BLUR = ctx.program(vertex_shader=VERT, fragment_shader=desk(open(ASSETS + "rsm
 vao = lambda p: ctx.vertex_array(p, [(vbo, "2f 2f", "aPosition", "aTexCoord")])
 
 def blur(rgb, vec, amount=0.5, samples=16, smooth=False):
-    """rgb: HxWx3 uint8, vec: HxWx4 float (fwd.xy, back.xy in px). Returns HxWx3 uint8."""
+    """rgb: HxWx3 uint8, vec: hxwx4 float (fwd.xy, back.xy in px OF THE VECTOR GRID), h x w may be
+    smaller than the frame (the shader scales by frameSize / flowSize). Returns HxWx3 uint8."""
     h, w = rgb.shape[:2]
+    fh, fw = vec.shape[:2]
     frame = np.dstack([rgb, np.full((h, w), 255, np.uint8)])
-    T = int(np.clip(round(max(w, h) / 48), 16, 64)); tw, th = -(-w // T), -(-h // T)
+    T = int(np.clip(round(max(fw, fh) / 48), 16, 64)); tw, th = -(-fw // T), -(-fh // T)
     ft = ctx.texture((w, h), 4, frame.tobytes()); ft.filter = (moderngl.LINEAR, moderngl.LINEAR); ft.repeat_x = ft.repeat_y = False
-    vt = ctx.texture((w, h), 4, vec.astype("f2").tobytes(), dtype="f2"); vt.filter = (moderngl.NEAREST, moderngl.NEAREST); vt.repeat_x = vt.repeat_y = False
-    t1 = ctx.texture((tw, h), 4, dtype="f2"); t1.filter = (moderngl.NEAREST, moderngl.NEAREST)
+    vt = ctx.texture((fw, fh), 4, vec.astype("f2").tobytes(), dtype="f2"); vt.filter = (moderngl.NEAREST, moderngl.NEAREST); vt.repeat_x = vt.repeat_y = False
+    t1 = ctx.texture((tw, fh), 4, dtype="f2"); t1.filter = (moderngl.NEAREST, moderngl.NEAREST)
     t2 = ctx.texture((tw, th), 4, dtype="f2"); t2.filter = (moderngl.NEAREST, moderngl.NEAREST)
     f1, f2 = ctx.framebuffer([t1]), ctx.framebuffer([t2])
     P_TILE["uTile"] = T
-    vt.use(1); P_TILE["uSrc"] = 1; P_TILE["uAxis"] = (1, 0); f1.use(); ctx.viewport = (0, 0, tw, h); vao(P_TILE).render(moderngl.TRIANGLE_STRIP)
+    vt.use(1); P_TILE["uSrc"] = 1; P_TILE["uAxis"] = (1, 0); f1.use(); ctx.viewport = (0, 0, tw, fh); vao(P_TILE).render(moderngl.TRIANGLE_STRIP)
     t1.use(3); P_TILE["uSrc"] = 3; P_TILE["uAxis"] = (0, 1); f2.use(); ctx.viewport = (0, 0, tw, th); vao(P_TILE).render(moderngl.TRIANGLE_STRIP)
     out = ctx.texture((w, h), 4); fbo = ctx.framebuffer([out]); fbo.use(); ctx.viewport = (0, 0, w, h)
     ft.use(0); vt.use(1); t2.use(2)

@@ -1,0 +1,20 @@
+# Gradle / Android Studio
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Build outputs and signing material (never commit a keystore)
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Python / test tool leftovers
+__pycache__/
+*.pyc
+*.bin

@@ -66,7 +66,7 @@ exact ground-truth vectors in the same shader, so it is the ceiling for any flow
 
 * `cut`: the mean vector magnitude smeared across the cut falls from 25.1 px to 0.
 * `small`: the share of fast pixels left without a vector falls from 87% to 4%.
-* The repo's own `tools/fast-motion-tesr` suite: 31 of 33 score bands unchanged, one band 0% to 98% good (a block
+* The repo's own `tools/fast-motion-test` suite: 31 of 33 score bands unchanged, one band 0% to 98% good (a block
   leaving the frame at 150 px/frame), one extreme-speed band 3.6 points lower (89.5% to 85.9%).
 * Fine detail off: `small` +10.3, `obj` +1.7, `parallax` +0.7, `multi` +0.2.
 * Cost: about +2% flow time on footage without fast movers or layered motion, about +20-35% on the `parallax` and
