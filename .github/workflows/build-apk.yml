@@ -12,9 +12,6 @@ on:
           - release
           - debug
         default: release
-  push:
-    tags:
-      - 'v*'
 
 permissions:
   contents: write   # needed to attach the APK to a release
