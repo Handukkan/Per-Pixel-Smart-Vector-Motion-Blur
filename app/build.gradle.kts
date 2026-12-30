@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Release signing comes from the environment (see RELEASING.md). Without a keystore the release
+// APK is signed with the debug key, so it still installs, but updates then need the same machine.
+val releaseKeystore: String? = System.getenv("OVB_KEYSTORE_FILE")?.takeIf { file(it).exists() }
+
 android {
     namespace = "com.hikkiv.openvectorblur"
     compileSdk = 34
@@ -24,6 +28,32 @@ android {
                 arguments += listOf("-DANDROID_STL=c++_shared")
             }
         }
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("OVB_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("OVB_KEY_ALIAS")
+                keyPassword = System.getenv("OVB_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            // R8 stays off on purpose: NativeFlow's JNI functions are looked up by name, and the
+            // APK is small anyway (the native libraries dominate it).
+            isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
+        }
+    }
+
+    lint {
+        // lintVital would otherwise gate assembleRelease on checks nobody has tuned for this app.
+        checkReleaseBuilds = false
     }
 
     buildFeatures {

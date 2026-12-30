@@ -78,6 +78,21 @@ vec4 fetchVec(vec2 framePx, vec2 flowScale, vec2 flowSize) {
     return texelFetch(uMotionVectors, p, 0);
 }
 
+// Smooth look: the field is already low-passed, so interpolating it is safe and hides the
+// texel grid when the flow texture is smaller than the frame.
+vec4 fetchVecLinear(vec2 framePx, vec2 flowScale, vec2 flowSize) {
+    vec2 q = framePx / flowScale - 0.5;               // continuous flow-texel coordinate
+    vec2 fl = floor(q);
+    vec2 t = q - fl;
+    ivec2 p0 = ivec2(fl);
+    ivec2 hi = ivec2(flowSize) - ivec2(1);
+    vec4 a = texelFetch(uMotionVectors, clamp(p0,                ivec2(0), hi), 0);
+    vec4 b = texelFetch(uMotionVectors, clamp(p0 + ivec2(1, 0), ivec2(0), hi), 0);
+    vec4 c = texelFetch(uMotionVectors, clamp(p0 + ivec2(0, 1), ivec2(0), hi), 0);
+    vec4 d = texelFetch(uMotionVectors, clamp(p0 + ivec2(1, 1), ivec2(0), hi), 0);
+    return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
 void main() {
     vec4 centerColor = texture(uCurrentFrame, vUv);
 
@@ -91,7 +106,7 @@ void main() {
 
     if (uSmoothLook == 1) {
         // The engine has already low-pass filtered the vectors for this mode.
-        vec4 v = fetchVec(xPx, flowScale, flowSize);
+        vec4 v = fetchVecLinear(xPx, flowScale, flowSize);
         vec2 f = v.rg * flowScale * k;
         vec2 b = v.ba * flowScale * k * BACK_SIGN;
         if (max(length(f), length(b)) < 0.25 || uSamples <= 0) {

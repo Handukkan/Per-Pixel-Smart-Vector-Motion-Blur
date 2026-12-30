@@ -3,22 +3,22 @@
 
     <!-- OpenVectorBlur: neutral graphite, one off-white accent. -->
     <style name="Theme.OpenVectorBlur" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#E4E6EA</item>
-        <item name="colorOnPrimary">#0E0F11</item>
-        <item name="colorPrimaryContainer">#2C2F34</item>
-        <item name="colorOnPrimaryContainer">#ECEDEF</item>
-        <item name="colorSecondary">#B9BDC4</item>
-        <item name="colorOnSecondary">#111214</item>
-        <item name="colorSurface">#0E0F11</item>
-        <item name="colorOnSurface">#ECEDEF</item>
-        <item name="colorSurfaceVariant">#202226</item>
-        <item name="colorOnSurfaceVariant">#8E939B</item>
-        <item name="colorOutline">#2C2F34</item>
-        <item name="colorOutlineVariant">#2C2F34</item>
-        <item name="android:colorBackground">#0E0F11</item>
-        <item name="android:windowBackground">#0E0F11</item>
-        <item name="android:statusBarColor">#0E0F11</item>
-        <item name="android:navigationBarColor">#0E0F11</item>
+        <item name="colorPrimary">#E2E2E8</item>
+        <item name="colorOnPrimary">#1A1C1E</item>
+        <item name="colorPrimaryContainer">#3D3E46</item>
+        <item name="colorOnPrimaryContainer">#E4E2E6</item>
+        <item name="colorSecondary">#C4C6CF</item>
+        <item name="colorOnSecondary">#1A1C1E</item>
+        <item name="colorSurface">#111114</item>
+        <item name="colorOnSurface">#E4E2E6</item>
+        <item name="colorSurfaceVariant">#29292E</item>
+        <item name="colorOnSurfaceVariant">#B0B2BA</item>
+        <item name="colorOutline">#8E9099</item>
+        <item name="colorOutlineVariant">#37383E</item>
+        <item name="android:colorBackground">#111114</item>
+        <item name="android:windowBackground">#111114</item>
+        <item name="android:statusBarColor">#111114</item>
+        <item name="android:navigationBarColor">#1C1C20</item>
     </style>
 
 </resources>

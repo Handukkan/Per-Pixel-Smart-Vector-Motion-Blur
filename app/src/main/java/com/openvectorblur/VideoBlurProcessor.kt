@@ -38,8 +38,13 @@ import java.nio.FloatBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -68,9 +73,16 @@ object VideoBlurProcessor {
 
     private const val TAG = "OpenVectorBlur"
 
-    /** Live export preview throttle: emit when EITHER limit is reached, whichever comes first. */
+    private const val OVERLAP_STAGES = true   // flow of frame i + 1 runs while frame i is rendered / encoded
+
+    /**
+     * Live export preview throttle: emit when EITHER limit is reached, whichever comes first.
+     * 80 ms = at most ~12 previews per second, so every frame is shown while the export runs at
+     * up to ~12 fps (the old 250 ms showed only every 2nd frame at 4 fps) and the readback cost
+     * stays bounded when it runs faster.
+     */
     private const val PREVIEW_EVERY_N_FRAMES = 5
-    private const val PREVIEW_MIN_INTERVAL_MS = 250L
+    private const val PREVIEW_MIN_INTERVAL_MS = 80L
 
     /** Longest edge (px) of the bitmaps delivered to `onFramePreview` during export. */
     private const val PREVIEW_MAX_DIM = 640
@@ -101,6 +113,9 @@ object VideoBlurProcessor {
     /** Soft, NSMB-like blur: smoothed vectors and a plain average along them, no layering. */
     @Volatile var smoothLook = true
 
+    /** Run the flow engine on smaller frames (automatic size). Same look, several times faster. */
+    @Volatile var fastEngine = true
+
     private fun ensureEngine(log: DiagLog) {
         if (!engineReady) {
             synchronized(this) {
@@ -114,9 +129,10 @@ object VideoBlurProcessor {
         }
         NativeFlow.configure(overlayTracking, fineDetail, largeMotion, fastMotion)
         NativeFlow.setSmoothVectors(smoothLook)
+        NativeFlow.setEngineDownscale(if (fastEngine) 0 else 1)
         log.d(
             "Flow options: overlayTracking=$overlayTracking fineDetail=$fineDetail " +
-                "largeMotion=$largeMotion fastMotion=$fastMotion smoothLook=$smoothLook"
+                "largeMotion=$largeMotion fastMotion=$fastMotion smoothLook=$smoothLook fastEngine=$fastEngine"
         )
     }
 
@@ -204,6 +220,7 @@ object VideoBlurProcessor {
         var decoder: FrameDecoder? = null
         var renderer: BlurRenderer? = null
         var previewReader: PreviewReader? = null
+        var pipeline: FramePipeline? = null
         var success = false
 
         try {
@@ -267,7 +284,11 @@ object VideoBlurProcessor {
             step = "create GL resources (quad, blur shader, decoder)"
             val q = Quad(); quad = q
             val dec = FrameDecoder(context, uri, info, q, -1L, log); decoder = dec
-            val rend = BlurRenderer(context, w, h, q); renderer = rend
+            val gridSize = NativeFlow.flowSize(w, h)               // what the engine will produce
+            val fw = gridSize ushr 16
+            val fh = gridSize and 0xFFFF
+            log.d("Flow grid: ${fw}x$fh for a ${w}x$h video (engine size ${if (fw == w) "full" else "1/${"%.1f".format(Locale.US, w.toFloat() / fw)}"})")
+            val rend = BlurRenderer(context, w, h, fw, fh, q); renderer = rend
             log.d("Blur shader (fullscreen.vert + rsmb_vector_blur.frag) compiled and linked")
             val reader = try {
                 PreviewReader(w, h, PREVIEW_MAX_DIM)
@@ -277,15 +298,23 @@ object VideoBlurProcessor {
             }
             previewReader = reader
             if (reader != null) log.d("Live preview enabled: ${reader.outW}x${reader.outH}")
-            val vectors = FloatArray(w * h * 4)
+            // While frame i is rendered and encoded, the flow of frame i + 1 is computed on a worker
+            // thread (see FramePipeline); that needs a second vector buffer, so only when it fits.
+            val vectorBytes = fw.toLong() * fh * 16
+            val overlap = OVERLAP_STAGES && Runtime.getRuntime().maxMemory() >= vectorBytes * 6
+            log.d("Stage overlap (flow of the next frame during render/encode): ${if (overlap) "on" else "off"}")
 
-            step = "decode first frame"
-            var prev: VideoFrame? = null
-            var curr = VideoFrame(w, h)
-            if (!dec.readNext(curr)) throw IllegalStateException("Video contains no decodable frames")
-            step = "decode second frame"
-            var next = VideoFrame(w, h)
-            var hasNext = dec.readNext(next)
+            step = "decode first frames + optical flow of the first frame"
+            val pipe = FramePipeline(
+                w, h, fw, fh, overlap,
+                decode = { f -> dec.readNext(f) },
+                flow = { p, c, n, out ->
+                    NativeFlow.computeBidirectionalVectors(p.gray, c.gray, n.gray, w, h, sensitivity, out)
+                },
+                onStep = { step = it }
+            )
+            pipeline = pipe
+            pipe.begin()
 
             var total = when {
                 info.frameCount > 0 -> info.frameCount
@@ -293,29 +322,25 @@ object VideoBlurProcessor {
                 else -> 0
             }
             log.d("Frames to process: ${if (total > 0) total.toString() else "unknown"}")
+            NativeFlow.timingReport()   // drop stage timings left over from preview runs
 
             var progressOk = reportProgress(onProgress, 0, progressText(0, total, 0), log)
             var previewEnabled = reader != null
             var framesSincePreview = 0
             var lastPreviewMs = 0L
-            var flowMs = 0L
             var renderMs = 0L
 
             while (true) {
                 checkActive()
-                val p = prev ?: curr
-                val n = if (hasNext) next else curr
-                val isLast = !hasNext
+                val curr = pipe.curr
+                val isLast = pipe.isLast
 
-                step = "optical flow (NativeFlow.computeBidirectionalVectors)"
-                val t0 = SystemClock.elapsedRealtime()
-                NativeFlow.computeBidirectionalVectors(p.gray, curr.gray, n.gray, w, h, sensitivity, vectors)
-                val t1 = SystemClock.elapsedRealtime()
+                pipe.startAhead()                       // flow of the next frame, in the background
 
                 step = "GL render (rsmb_vector_blur.frag)"
-                rend.draw(curr.rgba, vectors, blurAmount, samples)
+                val t1 = SystemClock.elapsedRealtime()
+                rend.draw(curr.rgba, pipe.vectors, blurAmount, samples)
                 val t2 = SystemClock.elapsedRealtime()
-                flowMs = t1 - t0
                 renderMs = t2 - t1
                 if (frameNo == 0) drainGlErrors(log, "first frame render")
 
@@ -364,17 +389,14 @@ object VideoBlurProcessor {
                     val elapsed = max(1L, SystemClock.elapsedRealtime() - startMs)
                     log.d(
                         "Frame $frameNo / ${if (total > 0) total.toString() else "?"} " +
-                            "(flow=${flowMs}ms, render=${renderMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
+                            "(flow=${pipe.flowMs}ms, wait=${pipe.waitMs}ms, render=${renderMs}ms, decode=${pipe.decodeMs}ms, avg ${"%.1f".format(Locale.US, frameNo * 1000f / elapsed)} fps)"
                     )
+                    val stages = NativeFlow.timingReport()
+                    if (stages.isNotEmpty()) log.d("Flow stages (ms/frame): $stages")
                 }
 
-                if (!hasNext) break
-                step = "decode next frame (after $frameNo rendered)"
-                val recycled = prev ?: VideoFrame(w, h)
-                prev = curr
-                curr = next
-                next = recycled
-                hasNext = dec.readNext(next)
+                if (isLast) break
+                pipe.advance()                          // decode ahead, wait for the flow, next frame
             }
 
             step = "finalize video (drain encoder, end of stream)"
@@ -405,6 +427,7 @@ object VideoBlurProcessor {
             )
             throw asException(t, "Export (step '$step')")
         } finally {
+            releaseQuietly(log, "flow worker") { pipeline?.close() }
             releaseQuietly(log, "live preview reader") { previewReader?.release() }
             releaseQuietly(log, "blur renderer") { renderer?.release() }
             releaseQuietly(log, "frame decoder") { decoder?.release() }
@@ -522,12 +545,15 @@ object VideoBlurProcessor {
 
             step = "create GL resources (quad, blur shader, FBO)"
             val q = Quad(); quad = q
-            val rend = BlurRenderer(context, w, h, q); renderer = rend
+            val gridSize = NativeFlow.flowSize(w, h)
+            val fw = gridSize ushr 16
+            val fh = gridSize and 0xFFFF
+            val rend = BlurRenderer(context, w, h, fw, fh, q); renderer = rend
             val tgt = OffscreenTarget(w, h); target = tgt
             checkActive()
 
             step = "optical flow (NativeFlow.computeBidirectionalVectors)"
-            val vectors = FloatArray(w * h * 4)
+            val vectors = FloatArray(fw * fh * 4)
             val t0 = SystemClock.elapsedRealtime()
             NativeFlow.computeBidirectionalVectors(prevFrame.gray, currFrame.gray, nextFrame.gray, w, h, sensitivity, vectors)
             val flowMs = SystemClock.elapsedRealtime() - t0
@@ -908,6 +934,131 @@ object VideoBlurProcessor {
         var ptsUs = 0L
     }
 
+    /**
+     * The frame window and the optical-flow scheduling of the export loop.
+     *
+     * [curr] is the frame being rendered and [vectors] its flow. Flow is CPU work, rendering and
+     * encoding are GPU / codec work, so the flow of the following frame is started on a worker
+     * thread ([startAhead]) before the current frame is rendered, and [advance] decodes one more
+     * frame and collects the result. Frame i gets exactly the flow of (i - 1, i, i + 1); the first
+     * frame uses itself as its previous frame and the last one as its next (as before).
+     * All GL work (decode, render, encode) stays on the calling thread.
+     */
+    private class FramePipeline(
+        private val w: Int,
+        private val h: Int,
+        private val flowW: Int,         // grid of the vectors (the engine may work on smaller frames)
+        private val flowH: Int,
+        overlap: Boolean,
+        private val decode: (VideoFrame) -> Boolean,
+        private val flow: (prev: VideoFrame, curr: VideoFrame, next: VideoFrame, out: FloatArray) -> Unit,
+        private val onStep: (String) -> Unit = {}
+    ) {
+        var curr: VideoFrame = VideoFrame(w, h)
+            private set
+        var vectors = FloatArray(flowW * flowH * 4)
+            private set
+        private var spare: FloatArray = vectors
+        private var nxt: VideoFrame? = null     // frame i + 1
+        private var nxt2: VideoFrame? = null    // frame i + 2
+        private val pool = java.util.ArrayDeque<VideoFrame>()
+        private var exec: ExecutorService? = null
+        private var pending: Future<*>? = null
+        private val bgFlowMs = AtomicLong(0)
+
+        /** Duration of the last flow computation (on the worker when overlapping). */
+        var flowMs = 0L
+            private set
+        /** How long the loop had to wait for that flow after rendering (0 = fully hidden). */
+        var waitMs = 0L
+            private set
+        var decodeMs = 0L
+            private set
+
+        init {
+            if (overlap) {
+                try { spare = FloatArray(flowW * flowH * 4) } catch (e: OutOfMemoryError) { spare = vectors }
+            }
+        }
+
+        private val overlapping get() = spare !== vectors
+
+        val isLast: Boolean get() = nxt == null
+
+        private fun decodeInto(): VideoFrame? {
+            val f = pool.pollFirst() ?: VideoFrame(w, h)
+            return if (decode(f)) f else { pool.addFirst(f); null }
+        }
+
+        /** Decodes the first frames and computes the flow of frame 0. */
+        fun begin() {
+            if (!decode(curr)) throw IllegalStateException("Video contains no decodable frames")
+            nxt = decodeInto()
+            nxt2 = if (nxt != null) decodeInto() else null
+            onStep("optical flow (NativeFlow.computeBidirectionalVectors)")
+            val t = SystemClock.elapsedRealtime()
+            flow(curr, curr, nxt ?: curr, vectors)
+            flowMs = SystemClock.elapsedRealtime() - t
+        }
+
+        /** Starts the flow of frame i + 1 in the background (no-op on the last frame / without overlap). */
+        fun startAhead() {
+            val following = nxt ?: return
+            if (!overlapping) return
+            val before = curr
+            val after = nxt2 ?: following
+            val out = spare
+            val ex = exec ?: Executors.newSingleThreadExecutor { r ->
+                Thread(r, "ovb-flow").also { it.isDaemon = true }
+            }.also { exec = it }
+            pending = ex.submit {
+                val t = SystemClock.elapsedRealtime()
+                flow(before, following, after, out)
+                bgFlowMs.set(SystemClock.elapsedRealtime() - t)
+            }
+        }
+
+        /** Call after the current frame is rendered and encoded; moves on to frame i + 1. */
+        fun advance() {
+            val following = nxt ?: throw IllegalStateException("advance() after the last frame")
+            onStep("decode next frame")
+            val tDec = SystemClock.elapsedRealtime()
+            val ahead = if (nxt2 != null) decodeInto() else null      // frame i + 3, while the flow runs
+            decodeMs = SystemClock.elapsedRealtime() - tDec
+
+            onStep("optical flow (NativeFlow.computeBidirectionalVectors)")
+            val job = pending
+            if (job != null) {
+                pending = null
+                val tWait = SystemClock.elapsedRealtime()
+                try {
+                    job.get()
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
+                waitMs = SystemClock.elapsedRealtime() - tWait
+                flowMs = bgFlowMs.get()
+                val done = spare; spare = vectors; vectors = done
+            } else {
+                waitMs = 0L
+                val t = SystemClock.elapsedRealtime()
+                flow(curr, following, nxt2 ?: following, vectors)      // the render of curr is done
+                flowMs = SystemClock.elapsedRealtime() - t
+            }
+
+            pool.addLast(curr)          // its gray was used by the flow above, its rgba by the render
+            curr = following
+            nxt = nxt2
+            nxt2 = ahead
+        }
+
+        fun close() {
+            exec?.shutdownNow()
+            exec = null
+            pending = null
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
     // GL helpers
     // ---------------------------------------------------------------------------------------
@@ -1109,7 +1260,16 @@ void main() {
     // Blur renderer (frame N only + RGBA16F motion vectors)
     // ---------------------------------------------------------------------------------------
 
-    private class BlurRenderer(context: Context, private val w: Int, private val h: Int, private val quad: Quad) {
+    /**
+     * [w] x [h] is the frame; [fw] x [fh] the grid of the motion vectors (the engine may work on
+     * smaller frames; the shader scales vectors by frameSize / flowSize), vectors in grid pixels.
+     */
+    private class BlurRenderer(
+        context: Context,
+        private val w: Int, private val h: Int,
+        private val fw: Int, private val fh: Int,
+        private val quad: Quad
+    ) {
         private val program = linkProgram(
             readAsset(context, "fullscreen.vert"),
             readAsset(context, "rsmb_vector_blur.frag")
@@ -1132,23 +1292,23 @@ void main() {
         private val locTileSrc = GL.glGetUniformLocation(tileProgram, "uSrc")
         private val locTileEdge = GL.glGetUniformLocation(tileProgram, "uTile")
         private val locTileAxis = GL.glGetUniformLocation(tileProgram, "uAxis")
-        private val tile = (max(w, h) / 48).coerceIn(16, 64)
-        private val tilesX = (w + tile - 1) / tile
-        private val tilesY = (h + tile - 1) / tile
+        private val tile = (max(fw, fh) / 48).coerceIn(16, 64)
+        private val tilesX = (fw + tile - 1) / tile
+        private val tilesY = (fh + tile - 1) / tile
 
         private val frameTex = createStorageTexture(w, h, GL.GL_RGBA8, GL.GL_LINEAR)
-        private val vectorTex = createStorageTexture(w, h, GL.GL_RGBA16F, GL.GL_NEAREST)
-        private val tileTexX = createStorageTexture(tilesX, h, GL.GL_RGBA16F, GL.GL_NEAREST)       // reduced along x
+        private val vectorTex = createStorageTexture(fw, fh, GL.GL_RGBA16F, GL.GL_NEAREST)
+        private val tileTexX = createStorageTexture(tilesX, fh, GL.GL_RGBA16F, GL.GL_NEAREST)      // reduced along x
         private val tileTexXY = createStorageTexture(tilesX, tilesY, GL.GL_RGBA16F, GL.GL_NEAREST) // then along y
         private val tileFboX = createFloatFbo(tileTexX, "tile-x")
         private val tileFboXY = createFloatFbo(tileTexXY, "tile-xy")
         private val vectorBuf: FloatBuffer =
-            ByteBuffer.allocateDirect(w * h * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+            ByteBuffer.allocateDirect(fw * fh * 4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
 
         // Median of a sparse sample of the vector field = the motion of the picture as a whole
         // (camera motion). The shader treats whatever moves differently from it as being in front.
-        private val domStep = max(1, Math.sqrt(w.toDouble() * h / 4096.0).toInt())
-        private val domScratch = FloatArray(((w + domStep - 1) / domStep) * ((h + domStep - 1) / domStep))
+        private val domStep = max(1, Math.sqrt(fw.toDouble() * fh / 4096.0).toInt())
+        private val domScratch = FloatArray(((fw + domStep - 1) / domStep) * ((fh + domStep - 1) / domStep))
         private val dominant = FloatArray(4)
 
         private fun createFloatFbo(texture: Int, what: String): Int {
@@ -1170,10 +1330,10 @@ void main() {
             for (c in 0 until 4) {
                 var n = 0
                 var y = 0
-                while (y < h) {
+                while (y < fh) {
                     var x = 0
-                    while (x < w) {
-                        domScratch[n++] = vectors[(y * w + x) * 4 + c]
+                    while (x < fw) {
+                        domScratch[n++] = vectors[(y * fw + x) * 4 + c]
                         x += domStep
                     }
                     y += domStep
@@ -1204,32 +1364,36 @@ void main() {
             GL.glActiveTexture(GL.GL_TEXTURE1)
             GL.glBindTexture(GL.GL_TEXTURE_2D, vectorTex)
             vectorBuf.clear()
-            vectorBuf.put(vectors, 0, w * h * 4)
+            vectorBuf.put(vectors, 0, fw * fh * 4)
             vectorBuf.position(0)
-            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, GL.GL_RGBA, GL.GL_FLOAT, vectorBuf)
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, fw, fh, GL.GL_RGBA, GL.GL_FLOAT, vectorBuf)
 
-            updateDominantMotion(vectors)
+            // Smooth look reads neither the tile maxima nor the dominant motion (see the shader),
+            // so those passes are skipped there.
+            if (!smoothLook) {
+                updateDominantMotion(vectors)
 
-            // Tile-max reduction: vectors -> (tilesX x h) -> (tilesX x tilesY).
-            // Unit 2 (the final tile texture) is unbound meanwhile so no pass reads what it writes.
-            GL.glActiveTexture(GL.GL_TEXTURE2)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-            GL.glUseProgram(tileProgram)
-            GL.glUniform1i(locTileEdge, tile)
+                // Tile-max reduction: vectors -> (tilesX x fh) -> (tilesX x tilesY).
+                // Unit 2 (the final tile texture) is unbound meanwhile so no pass reads what it writes.
+                GL.glActiveTexture(GL.GL_TEXTURE2)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+                GL.glUseProgram(tileProgram)
+                GL.glUniform1i(locTileEdge, tile)
 
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboX)
-            GL.glViewport(0, 0, tilesX, h)
-            GL.glUniform1i(locTileSrc, 1)
-            GL.glUniform2i(locTileAxis, 1, 0)
-            quad.draw()
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboX)
+                GL.glViewport(0, 0, tilesX, fh)
+                GL.glUniform1i(locTileSrc, 1)
+                GL.glUniform2i(locTileAxis, 1, 0)
+                quad.draw()
 
-            GL.glActiveTexture(GL.GL_TEXTURE3)
-            GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexX)
-            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboXY)
-            GL.glViewport(0, 0, tilesX, tilesY)
-            GL.glUniform1i(locTileSrc, 3)
-            GL.glUniform2i(locTileAxis, 0, 1)
-            quad.draw()
+                GL.glActiveTexture(GL.GL_TEXTURE3)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexX)
+                GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, tileFboXY)
+                GL.glViewport(0, 0, tilesX, tilesY)
+                GL.glUniform1i(locTileSrc, 3)
+                GL.glUniform2i(locTileAxis, 0, 1)
+                quad.draw()
+            }
 
             GL.glActiveTexture(GL.GL_TEXTURE2)
             GL.glBindTexture(GL.GL_TEXTURE_2D, tileTexXY)
@@ -1289,7 +1453,6 @@ void main() {
         private val frameSemaphore = Semaphore(0)
         private val stMatrix = FloatArray(16)
         private val bufferInfo = MediaCodec.BufferInfo()
-        private val scratch = ByteArray(width * height * 4)
         private var inputDone = false
         private var outputDone = false
 
@@ -1421,19 +1584,9 @@ void main() {
             GL.glReadPixels(0, 0, width, height, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, dst.rgba)
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
 
-            // Rec.601 luma, same bottom-up row order as the RGBA buffer.
+            // Rec.601 luma, same bottom-up row order as the RGBA buffer (native: no copy, no per-pixel JVM work).
             dst.rgba.position(0)
-            dst.rgba.get(scratch)
-            dst.rgba.position(0)
-            val gray = dst.gray
-            var s = 0
-            for (i in gray.indices) {
-                val r = scratch[s].toInt() and 0xFF
-                val g = scratch[s + 1].toInt() and 0xFF
-                val b = scratch[s + 2].toInt() and 0xFF
-                gray[i] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
-                s += 4
-            }
+            NativeFlow.rgbaToGray(dst.rgba, dst.gray, width * height)
             dst.ptsUs = ptsUs
         }
 

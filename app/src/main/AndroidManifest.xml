@@ -17,7 +17,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="OpenVectorBlur"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+        android:theme="@style/Theme.OpenVectorBlur">
 
         <!-- Main activity -->
         <activity

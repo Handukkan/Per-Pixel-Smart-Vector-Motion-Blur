@@ -1,6 +1,6 @@
 
 <p align="center">
-  <img src="logo/logo (1).svg" width="160" alt="OpenVectorBlur logo">
+  <img src="logo/logo.svg" width="160" alt="OpenVectorBlur logo">
 </p>
 
 <h1 align="center">OpenVectorBlur</h1>
@@ -21,10 +21,13 @@ Stand as **Open-Source Vector Motion Blur**. OpenVectorBlur adds realistic motio
 - **Speed-adaptive smoothing:** slow pixels get a small smoothing window and fast pixels a larger one; near-static pixels are skipped to save work.
 - **Edge-aware sampling:** vectors are fetched unfiltered so foreground and background motion aren't blended, and samples are weighted by speed similarity to keep edges of moving objects clean.
 - **Jittered sampling and soft fade:** per-pixel interleaved gradient noise turns ghost copies into fine noise, and a smooth fade avoids a visible boundary between blurred and unblurred regions.
-- **Fast iteration:** flow runs at half resolution by default, and raw flows are cached, so moving a slider doesn't recompute optical flow. During export, the cache is reused as the frame window slides forward.
+- **Fast iteration:** raw flows are cached, so moving a slider doesn't recompute optical flow. During export, the cache is reused as the frame window slides forward.
+- **Smooth look:** an even, soft blur: each pixel is averaged along its own smoothed motion vector, with no layering. Turn it off for the layered RSMB-style look where fast objects smear over a still background.
+- **Fast engine:** with Smooth look, the whole flow engine runs on frames about 512 px on the long side and the GPU scales the vectors up. On the test footage the picture stays the same; the engine gets several times faster (see [Performance](#performance)).
+- **Pipelined export:** the optical flow of the next frame is computed on a worker thread while the current frame is rendered and encoded.
 - **Live preview:** scrub a timeline slider and see the blur on any frame before exporting.
 - **Full video export:** decodes with MediaCodec, renders with GLES 3.2, and re-encodes to H.264 MP4. Frame count, timestamps, resolution and rotation are preserved (no frame interpolation), and the original audio is copied over.
-- **Built-in diagnostics:** an on-screen log shows the exact pipeline step on failure, and resources are released cleanly.
+- **Built-in diagnostics:** an on-screen log shows the exact pipeline step on failure, and resources are released cleanly. During export it also prints the time of every flow stage per frame (`Flow stages (ms/frame)`), which shows where the time goes on your phone.
 
 ## Preview Looks
 
@@ -48,10 +51,12 @@ Test in My Home Screen:
 For each frame N, the export pipeline runs:
 
 1. **Decode:** MediaCodec to SurfaceTexture to RGBA frame.
-2. **Grayscale:** frames N-1, N and N+1 are converted for flow estimation.
-3. **Flow:** `NativeFlow.computeBidirectionalVectors` (C++ / OpenCV DIS) produces forward and backward vectors, filtered and smoothed as described above.
-4. **Blur:** a GLES 3.2 fragment shader (`rsmb_vector_blur.frag`) blurs frame N along those vectors. A small tile-max pass (`rsmb_tilemax.frag`) first finds the fastest vectors near every pixel, so a fast object also smears over the still background beside it, and the background shows through its soft edges, as in RSMB. Motion relative to the frame's dominant (camera) motion decides what is in front.
+2. **Grayscale:** frames N-1, N and N+1 are converted for flow estimation (native code).
+3. **Flow:** `NativeFlow.computeBidirectionalVectors` (C++ / OpenCV DIS) produces forward and backward vectors, filtered and smoothed as described above. With Smooth look and Fast engine it works on frames about 512 px wide and returns a small vector grid (`NativeFlow.flowSize`); otherwise it returns full-size vectors.
+4. **Blur:** a GLES 3.2 fragment shader (`rsmb_vector_blur.frag`) blurs frame N along those vectors, scaling the vector grid to the frame. In Smooth look it averages along each pixel's own (interpolated) vectors. In the layered look, a small tile-max pass (`rsmb_tilemax.frag`) first finds the fastest vectors near every pixel, so a fast object also smears over the still background beside it, and the background shows through its soft edges, as in RSMB. Motion relative to the frame's dominant (camera) motion decides what is in front.
 5. **Encode:** MediaCodec (AVC) and MediaMuxer write the output MP4.
+
+Steps 3 and 5 overlap: while frame N is rendered and encoded, the flow of frame N+1 is already running on a worker thread (`FramePipeline` in `VideoBlurProcessor.kt`).
 
 ## Controls
 
@@ -69,6 +74,10 @@ Switches:
 | Overlay tracking | on | Keeps blurring moving things behind static banners, text and translucent GUI; opaque overlays stay sharp |
 | Fine detail | on | Slower, finer flow for small fast detail (asphalt, grass, gravel) |
 | Fast motion | on | Recovers vectors for very fast motion: the ground rushing past when moving forward or zooming (radial blur), hard pans. See below |
+| Smooth look | on | Soft, even blur along smoothed vectors (see Features). Off gives the layered RSMB-style look |
+| Fast engine | on | Runs the flow engine on smaller frames (needs Smooth look). Always full size when **Fine detail** or **Overlay tracking** is on, because those need pixel-accurate flow and edges. Turn it off if tiny, very fast objects lose their blur |
+
+**For speed:** Fine detail and Overlay tracking default to on, which keeps the engine at full size. Turn them off (and keep Smooth look and Fast engine on) for the fastest export on footage without HUD or text.
 
 ### Fast motion
 
@@ -95,6 +104,19 @@ Three more stages of the flow engine (`optical_flow_engine.cpp`, constants in th
 
 [`tools/flow-benchmark`](tools/flow-benchmark/README.md) runs the real engine and the real blur shaders on layered scenes with exact ground truth and scores the blur against a brute-force sub-frame average. On eleven scenes it improved the mean PSNR by about 1.3 dB, by about 9.5 dB on small fast objects, by about 3 dB on a multi-layer parallax scene, and removed all vector leakage across scene cuts. The largest loss on any scene was 0.3 dB. See the tool's README for the table and the caveats.
 
+## Performance
+
+Measured on a TECNO LG6n (Helio G85, Mali-G52) exporting a 1920x804, 24 fps, 26 s clip (644 frames) with Fine detail and Overlay tracking off, Fast motion and Smooth look on:
+
+| Build | Time per frame | Whole export |
+|-------|---------------|--------------|
+| Before the speed work (v1.4 code, debug build) | about 2.4 s | about 25 minutes |
+| v1.5 code, debug build | about 0.25 s (4.1 fps) | 159 s |
+
+Calm scenes export at 5 to 6 fps and busy ones at 3 to 4 fps on that phone. What changed: the engine works on small frames (Fast engine), the vectors reach the GPU as a small grid instead of full-size data, unused GPU passes are skipped in Smooth look, the mover search shares its image transforms and runs on all cores, grayscale conversion is native, and flow overlaps with rendering and encoding. v1.5 also forces `-O3` for the native code in every build type. CMake adds `-O0` after the `-O3` from `cppFlags` in debug builds, so the debug build above most likely ran the engine unoptimised; on a desktop core the engine alone is about twice as fast with `-O3`. Expect a release build to be faster than the numbers above.
+
+Quality was checked against the previous engine and against a reference app's output on two test clips (about 65 dB against the previous output on a mostly flat clip; equal or slightly closer to the reference on a textured one). That is a small test set: if tiny, very fast objects lose blur, turn **Fast engine** off.
+
 ## Requirements
 
 - Android 8.0 (API 26) or newer
@@ -109,12 +131,12 @@ Three more stages of the flow engine (`optical_flow_engine.cpp`, constants in th
 ```bash
 git clone https://github.com/Handukkan/Per-Pixel-Smart-Vector-Motion-Blur.git
 cd Per-Pixel-Smart-Vector-Motion-Blur
-gradle assembleDebug
+gradle assembleRelease      # optimised; or: gradle assembleDebug
 ```
 
-The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+The APK is written to `app/build/outputs/apk/release/app-release.apk` (or `.../debug/app-debug.apk`). Without a release keystore the release APK is signed with the debug key, so it installs but cannot update a build signed with another key. The native code is compiled with `-O3` in both variants.
 
-**With GitHub Actions:** run the **Build OpenVectorBlur APK** workflow from the *Actions* tab (manual trigger), then download the `OpenVectorBlur-APK` artifact.
+**With GitHub Actions:** run the **Build OpenVectorBlur APK** workflow from the *Actions* tab (choose `release` or `debug`), then download the `OpenVectorBlur-APK` artifact. Pushing a tag such as `v1.5` builds the release APK and attaches it to a GitHub Release. See [`RELEASING.md`](RELEASING.md) for signing and the release steps.
 
 ## Usage
 
@@ -131,6 +153,7 @@ app/src/main/
 │   ├── MainActivity.kt          # UI: preview, sliders, export
 │   ├── VideoBlurProcessor.kt    # Decode, GL render, encode pipeline
 │   ├── NativeFlow.kt            # JNI bridge to the C++ flow engine
+│   ├── UiKit.kt                 # Palette and view helpers shared by the screens
 │   └── CreditsActivity.kt       # Credits screen
 ├── cpp/
 │   ├── optical_flow_engine.cpp  # DIS flow, consistency check, RANSAC fallback, fast-motion recovery, scene cuts, mover recovery
@@ -146,7 +169,7 @@ tools/
 
 ## Tuning
 
-Advanced quality and speed settings are constants at the top of `optical_flow_engine.cpp`, such as `kFlowScale` (flow resolution), `kRadius` / `kRadiusFast` (smoothing windows) and the RANSAC parameters. If forward-only and backward-only smears go the same direction on your build, flip `BACK_SIGN` in the shader. The blur shader's depth softness (`DEPTH_SOFT_*`) and trail tolerance (`TRAIL_TOL_*`) are constants at its top. `tools/shader-test` runs the shaders on synthetic scenes against a brute-force motion blur (needs `moderngl`, `numpy`, `scipy`, `pillow` and a software GL such as Mesa).
+Advanced quality and speed settings are constants at the top of `optical_flow_engine.cpp`, such as `kFlowScale` (flow resolution), `kEngineTargetLong` (size the Fast engine works at), `kRadius` / `kRadiusFast` (smoothing windows) and the RANSAC parameters. If forward-only and backward-only smears go the same direction on your build, flip `BACK_SIGN` in the shader. The blur shader's depth softness (`DEPTH_SOFT_*`) and trail tolerance (`TRAIL_TOL_*`) are constants at its top. `tools/shader-test` runs the shaders on synthetic scenes against a brute-force motion blur (needs `moderngl`, `numpy`, `scipy`, `pillow` and a software GL such as Mesa).
 
 ## Built With
 
