@@ -71,8 +71,8 @@ Switches:
 
 | Switch | Default | What it does |
 |--------|---------|--------------|
-| Overlay tracking | on | Keeps blurring moving things behind static banners, text and translucent GUI; opaque overlays stay sharp |
-| Fine detail | on | Slower, finer flow for small fast detail (asphalt, grass, gravel) |
+| Overlay tracking | off | Keeps blurring moving things behind static banners, text and translucent GUI; opaque overlays stay sharp |
+| Fine detail | off | Slower, finer flow for small fast detail (asphalt, grass, gravel) |
 | Fast motion | on | Recovers vectors for very fast motion: the ground rushing past when moving forward or zooming (radial blur), hard pans. See below |
 | Smooth look | on | Soft, even blur along smoothed vectors (see Features). Off gives the layered RSMB-style look |
 | Fast engine | on | Runs the flow engine on smaller frames (needs Smooth look). Always full size when **Fine detail** or **Overlay tracking** is on, because those need pixel-accurate flow and edges. Turn it off if tiny, very fast objects lose their blur |
