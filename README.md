@@ -110,8 +110,8 @@ Measured on a TECNO LG6n (Helio G85, Mali-G52) exporting a 1920x804, 24 fps, 26 
 
 | Build | Time per frame | Whole export |
 |-------|---------------|--------------|
-| Before the speed work (v1.4 code, debug build) | about 2.4 s | about 25 minutes |
-| v1.5 code, debug build | about 0.25 s (4.1 fps) | 159 s |
+| Before the speed work (v1.3 and v1.4 code, debug build) | about 2.4 s | about 25 minutes |
+| v1.4 release | about 0.25 s (4.1 fps) | 159 s |
 
 Calm scenes export at 5 to 6 fps and busy ones at 3 to 4 fps on that phone. What changed: the engine works on small frames (Fast engine), the vectors reach the GPU as a small grid instead of full-size data, unused GPU passes are skipped in Smooth look, the mover search shares its image transforms and runs on all cores, grayscale conversion is native, and flow overlaps with rendering and encoding. v1.5 also forces `-O3` for the native code in every build type. CMake adds `-O0` after the `-O3` from `cppFlags` in debug builds, so the debug build above most likely ran the engine unoptimised; on a desktop core the engine alone is about twice as fast with `-O3`. Expect a release build to be faster than the numbers above.
 
@@ -136,7 +136,7 @@ gradle assembleRelease      # optimised; or: gradle assembleDebug
 
 The APK is written to `app/build/outputs/apk/release/app-release.apk` (or `.../debug/app-debug.apk`). Without a release keystore the release APK is signed with the debug key, so it installs but cannot update a build signed with another key. The native code is compiled with `-O3` in both variants.
 
-**With GitHub Actions:** run the **Build OpenVectorBlur APK** workflow from the *Actions* tab (choose `release` or `debug`), then download the `OpenVectorBlur-APK` artifact. Pushing a tag such as `v1.5` builds the release APK and attaches it to a GitHub Release. See [`RELEASING.md`](RELEASING.md) for signing and the release steps.
+**With GitHub Actions:** run the **Build OpenVectorBlur APK** workflow from the *Actions* tab (choose `release` or `debug`), then download the `OpenVectorBlur-APK` artifact. Pushing a tag such as `v1.4` builds the release APK and attaches it to a GitHub Release. See [`RELEASING.md`](RELEASING.md) for signing and the release steps.
 
 ## Usage
 
@@ -183,5 +183,5 @@ Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
 
 ## Author
 
-Created by [Handukkan](https://github.com/Handukkan).
+Created by [Handukkan (HikkiV)](https://github.com/Handukkan).
 with the Help of Gemini and Claude (Most of them actually XD)
