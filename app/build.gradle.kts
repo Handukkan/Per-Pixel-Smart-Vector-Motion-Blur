@@ -15,7 +15,7 @@ android {
         applicationId = "com.hikkiv.openvectorblur"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
+        versionCode = 4
         versionName = "1.4"
 
         ndk {
